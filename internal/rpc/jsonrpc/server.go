@@ -358,18 +358,27 @@ func (s *Server) invalidAuth(req *dcrjson.Request) bool {
 }
 
 func (s *Server) websocketClientRead(ctx context.Context, wsc *websocketClient) {
+	defer wsc.cancel()
+	defer close(wsc.allRequests)
 	for {
 		_, request, err := wsc.conn.ReadMessage()
 		if err != nil {
-			if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-				log.Warnf("Websocket receive failed from client %s: %v",
-					remoteAddr(ctx), err)
+			select {
+			case <-wsc.quit:
+				// The server closed the connection.
+			default:
+				if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+					log.Warnf("Websocket receive failed from client %s: %v",
+						remoteAddr(ctx), err)
+				}
 			}
-			close(wsc.allRequests)
-			wsc.cancel()
-			break
+			return
 		}
-		wsc.allRequests <- request
+		select {
+		case wsc.allRequests <- request:
+		case <-wsc.quit:
+			return
+		}
 	}
 }
 
@@ -546,6 +555,7 @@ func (s *Server) websocketClientRPC(ctx context.Context, wsc *websocketClient) {
 	go s.websocketClientSend(ctx, wsc)
 
 	<-wsc.quit
+	wsc.conn.Close()
 }
 
 // maxRequestSize specifies the maximum number of bytes in the request body
