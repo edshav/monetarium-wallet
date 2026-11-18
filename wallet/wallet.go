@@ -5465,7 +5465,10 @@ func (w *Wallet) LockedOutpoints(ctx context.Context, accountName string) ([]mon
 // UnminedTransactions returns all unmined transactions from the wallet.
 // Transactions are sorted in dependency order making it suitable to range them
 // in order to broadcast at wallet startup.  This method skips over any
-// transactions that are recorded as unpublished.
+// transactions that are recorded as unpublished, and over SSFee transactions:
+// only the block template builds one, from the fees of the block it goes into,
+// so a resent one serves no purpose.  A reorg can leave one unmined until a
+// block connects with no rescan point.
 func (w *Wallet) UnminedTransactions(ctx context.Context) ([]*wire.MsgTx, error) {
 	const op errors.Op = "wallet.UnminedTransactions"
 	var recs []*udb.TxRecord
@@ -5479,7 +5482,7 @@ func (w *Wallet) UnminedTransactions(ctx context.Context) ([]*wire.MsgTx, error)
 	}
 	txs := make([]*wire.MsgTx, 0, len(recs))
 	for i := range recs {
-		if recs[i].Unpublished {
+		if recs[i].Unpublished || recs[i].TxType == stake.TxTypeSSFee {
 			continue
 		}
 		txs = append(txs, &recs[i].MsgTx)
