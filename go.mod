@@ -14,29 +14,29 @@ require (
 	github.com/jrick/bitset v1.0.0
 	github.com/jrick/logrotate v1.0.0
 	github.com/jrick/wsrpc/v2 v2.3.8
-	github.com/monetarium/monetarium-node/addrmgr v1.3.14
-	github.com/monetarium/monetarium-node/blockchain v1.3.14
-	github.com/monetarium/monetarium-node/blockchain/stake v1.3.14
-	github.com/monetarium/monetarium-node/blockchain/standalone v1.3.14
-	github.com/monetarium/monetarium-node/certgen v1.3.14
-	github.com/monetarium/monetarium-node/chaincfg v1.3.14
-	github.com/monetarium/monetarium-node/chaincfg/chainhash v1.3.14
-	github.com/monetarium/monetarium-node/cointype v1.3.14
-	github.com/monetarium/monetarium-node/connmgr v1.3.14
-	github.com/monetarium/monetarium-node/crypto/blake256 v1.3.14
-	github.com/monetarium/monetarium-node/crypto/rand v1.3.14
-	github.com/monetarium/monetarium-node/crypto/ripemd160 v1.3.14
-	github.com/monetarium/monetarium-node/dcrec v1.3.14
-	github.com/monetarium/monetarium-node/dcrec/secp256k1 v1.3.14
-	github.com/monetarium/monetarium-node/dcrjson v1.3.14
-	github.com/monetarium/monetarium-node/dcrutil v1.3.14
-	github.com/monetarium/monetarium-node/gcs v1.3.14
-	github.com/monetarium/monetarium-node/hdkeychain v1.3.14
-	github.com/monetarium/monetarium-node/mixing v1.3.14
-	github.com/monetarium/monetarium-node/rpc/jsonrpc/types v1.3.14
-	github.com/monetarium/monetarium-node/rpcclient v1.3.14
-	github.com/monetarium/monetarium-node/txscript v1.3.14
-	github.com/monetarium/monetarium-node/wire v1.3.14
+	github.com/monetarium/monetarium-node/addrmgr v1.3.15
+	github.com/monetarium/monetarium-node/blockchain v1.3.15
+	github.com/monetarium/monetarium-node/blockchain/stake v1.3.15
+	github.com/monetarium/monetarium-node/blockchain/standalone v1.3.15
+	github.com/monetarium/monetarium-node/certgen v1.3.15
+	github.com/monetarium/monetarium-node/chaincfg v1.3.15
+	github.com/monetarium/monetarium-node/chaincfg/chainhash v1.3.15
+	github.com/monetarium/monetarium-node/cointype v1.3.15
+	github.com/monetarium/monetarium-node/connmgr v1.3.15
+	github.com/monetarium/monetarium-node/crypto/blake256 v1.3.15
+	github.com/monetarium/monetarium-node/crypto/rand v1.3.15
+	github.com/monetarium/monetarium-node/crypto/ripemd160 v1.3.15
+	github.com/monetarium/monetarium-node/dcrec v1.3.15
+	github.com/monetarium/monetarium-node/dcrec/secp256k1 v1.3.15
+	github.com/monetarium/monetarium-node/dcrjson v1.3.15
+	github.com/monetarium/monetarium-node/dcrutil v1.3.15
+	github.com/monetarium/monetarium-node/gcs v1.3.15
+	github.com/monetarium/monetarium-node/hdkeychain v1.3.15
+	github.com/monetarium/monetarium-node/mixing v1.3.15
+	github.com/monetarium/monetarium-node/rpc/jsonrpc/types v1.3.15
+	github.com/monetarium/monetarium-node/rpcclient v1.3.15
+	github.com/monetarium/monetarium-node/txscript v1.3.15
+	github.com/monetarium/monetarium-node/wire v1.3.15
 	go.etcd.io/bbolt v1.3.11
 	golang.org/x/crypto v0.33.0
 	golang.org/x/sync v0.11.0
@@ -59,9 +59,9 @@ require (
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.3.0 // indirect
 	github.com/decred/dcrd/wire v1.7.0 // indirect
 	github.com/klauspost/cpuid/v2 v2.2.8 // indirect
-	github.com/monetarium/monetarium-node/container/lru v1.3.14 // indirect
-	github.com/monetarium/monetarium-node/database v1.3.14 // indirect
-	github.com/monetarium/monetarium-node/dcrec/edwards v1.3.14 // indirect
+	github.com/monetarium/monetarium-node/container/lru v1.3.15 // indirect
+	github.com/monetarium/monetarium-node/database v1.3.15 // indirect
+	github.com/monetarium/monetarium-node/dcrec/edwards v1.3.15 // indirect
 	golang.org/x/net v0.34.0 // indirect
 	golang.org/x/sys v0.30.0 // indirect
 	golang.org/x/text v0.22.0 // indirect
