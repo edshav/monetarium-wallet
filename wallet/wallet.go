@@ -333,6 +333,8 @@ func (w *Wallet) VotingEnabled() bool {
 
 // IsTSpendCached returns whether the given hash is already cached.
 func (w *Wallet) IsTSpendCached(hash *chainhash.Hash) bool {
+	w.stakeSettingsLock.Lock()
+	defer w.stakeSettingsLock.Unlock()
 	if _, ok := w.tspends[*hash]; ok {
 		return true
 	}

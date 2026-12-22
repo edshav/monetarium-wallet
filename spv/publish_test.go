@@ -25,12 +25,12 @@ import (
 )
 
 // connectRecordingPeer connects to a remote peer that passes on the tx and inv
-// messages it receives and answers getinitstate with an empty initstate.
+// messages it receives and answers getinitstate with tspends.
 // With hangUp it closes the connection on the first ping, which it is then
 // sent, and the returned peer has disconnected: its writer takes one more
 // message, fails to write it and stops, so only its next send succeeds and
 // every later one waits for its context.
-func connectRecordingPeer(t *testing.T, hangUp bool) (*p2p.RemotePeer, <-chan wire.Message) {
+func connectRecordingPeer(t *testing.T, hangUp bool, tspends ...chainhash.Hash) (*p2p.RemotePeer, <-chan wire.Message) {
 	t.Helper()
 	params := chaincfg.SimNetParams()
 	received := make(chan wire.Message, 100)
@@ -66,7 +66,9 @@ func connectRecordingPeer(t *testing.T, hangUp bool) (*p2p.RemotePeer, <-chan wi
 					return
 				}
 			case *wire.MsgGetInitState:
-				if write(wire.NewMsgInitState()) != nil {
+				reply := wire.NewMsgInitState()
+				reply.TSpendHashes = tspends
+				if write(reply) != nil {
 					return
 				}
 			case *wire.MsgTx, *wire.MsgInv:
