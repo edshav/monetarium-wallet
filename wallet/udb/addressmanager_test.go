@@ -1307,7 +1307,7 @@ func TestDecryptedAccountKeyZeroed(t *testing.T) {
 			db, teardown := tempDB(t)
 			defer teardown()
 
-			params := chaincfg.TestNet3Params()
+			params := chaincfg.SimNetParams() // cheap scrypt
 			err := Initialize(ctx, db, params, seed, pubPassphrase, privPassphrase)
 			if err != nil {
 				t.Fatal(err)
