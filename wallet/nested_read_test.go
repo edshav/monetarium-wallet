@@ -174,8 +174,8 @@ func walletTicket(ctx context.Context, t *testing.T, f *vspPaymentFixture) *wire
 	return tx
 }
 
-// scanHeight is past the first height from which the scan for unspent and
-// unexpired tickets starts at a block of the chain.
+// scanHeight is past the tip heights from which the scan for unspent and
+// unexpired tickets starts at the genesis block.
 const scanHeight = 400
 
 // TestTicketScanDuringGrowingCommit ensures that the scans for the tickets a
@@ -304,6 +304,90 @@ func TestForUnspentUnexpiredTicketsErrors(t *testing.T) {
 	}
 	check("failed scan", 0, 2, errors.NotExist)
 	check("failed scan, cancelled", 1, 1, errors.NotExist)
+}
+
+// TestForUnspentUnexpiredTicketsStartHeight ensures that a ticket below the tip
+// is found, once, from its block until it leaves the scan's window, also while
+// the chain is shorter than that window.
+func TestForUnspentUnexpiredTicketsStartHeight(t *testing.T) {
+	ctx := context.Background()
+	f, teardown := ticketFixture(ctx, t, false, 0)
+	defer teardown()
+
+	ticket := walletTicket(ctx, t, f)
+	f.mine(ctx, t, ticket)
+	if f.tip.Height != 2 {
+		t.Fatalf("ticket mined at height %d, want 2", f.tip.Height)
+	}
+	found := []chainhash.Hash{ticket.TxHash()}
+
+	// The scan starts window blocks below the tip.
+	params := f.cfg.Params
+	window := int(params.TicketExpiry) + int(params.TicketMaturity) - 8
+	for _, tc := range []struct {
+		tip  int
+		want []chainhash.Hash
+	}{
+		{2, found}, // the ticket is in the tip block
+		{3, found},
+		{window - 1, found},
+		{window, found}, // starts at the genesis block
+		{window + 1, found},
+		{window + 2, found}, // starts at the ticket's block
+		{window + 3, nil},
+	} {
+		if n := tc.tip - int(f.tip.Height); n > 0 {
+			f.mineEmpty(ctx, t, n)
+		}
+		var got []chainhash.Hash
+		err := f.w.ForUnspentUnexpiredTickets(ctx, func(hash *chainhash.Hash) error {
+			got = append(got, *hash)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("tip %d: got tickets %v, want %v", tc.tip, got, tc.want)
+		}
+	}
+}
+
+// TestForUnspentUnexpiredTicketsVoted ensures that a ticket below the tip of a
+// chain shorter than the scan's window is not returned once it has voted.
+func TestForUnspentUnexpiredTicketsVoted(t *testing.T) {
+	ctx := context.Background()
+	f, teardown := ticketFixture(ctx, t, false, 0)
+	defer teardown()
+
+	ticket := walletTicket(ctx, t, f)
+	f.mine(ctx, t, ticket)
+	f.mineEmpty(ctx, t, 1)
+	ticketHash, tipHash := ticket.TxHash(), f.tip.BlockHash()
+
+	check := func(name string, want ...chainhash.Hash) {
+		t.Helper()
+		var got []chainhash.Hash
+		err := f.w.ForUnspentUnexpiredTickets(ctx, func(hash *chainhash.Hash) error {
+			got = append(got, *hash)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: got tickets %v, want %v", name, got, want)
+		}
+	}
+	check("before the vote", ticketHash)
+
+	vote, err := createUnsignedVote(&ticketHash, ticket, int32(f.tip.Height), &tipHash,
+		stake.VoteBits{Bits: 1}, f.w.subsidyCache, f.cfg.Params, true, true, make([]byte, 20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mine(ctx, t, vote)
+	check("after the vote")
 }
 
 // votingNetwork reports no agendas and records the votes it is given.

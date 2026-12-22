@@ -7091,8 +7091,10 @@ func (w *Wallet) ForUnspentUnexpiredTickets(ctx context.Context,
 
 	const requiredConfs = 6 + 2
 	_, blockHeight := w.MainChainTip(ctx)
-	startBlockNum := blockHeight -
-		int32(params.TicketExpiry+uint32(params.TicketMaturity)-requiredConfs)
+	// GetTickets takes a negative start height as the end of the chain and scans
+	// backwards from there, which finds no mined ticket below the tip.
+	startBlockNum := max(0, blockHeight-
+		int32(params.TicketExpiry+uint32(params.TicketMaturity)-requiredConfs))
 	startBlock := NewBlockIdentifierFromHeight(startBlockNum)
 	endBlock := NewBlockIdentifierFromHeight(blockHeight)
 
