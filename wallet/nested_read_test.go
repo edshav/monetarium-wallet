@@ -194,6 +194,7 @@ func TestTicketScanDuringGrowingCommit(t *testing.T) {
 			ctx := context.Background()
 			f, teardown := ticketFixture(ctx, t, false, scanHeight)
 			w := f.w
+			var tickets []*wire.MsgTx
 			var hashes []chainhash.Hash
 			for i, status := range []udb.FeeStatus{
 				1: udb.VSPFeeProcessPaid,
@@ -201,8 +202,8 @@ func TestTicketScanDuringGrowingCommit(t *testing.T) {
 				4: udb.VSPFeeProcessPaid,
 			} {
 				ticket := walletTicket(ctx, t, f)
-				f.mine(ctx, t, ticket)
 				hash := ticket.TxHash()
+				tickets = append(tickets, ticket)
 				hashes = append(hashes, hash)
 				if i == 0 || i == 3 {
 					continue // no VSP
@@ -219,6 +220,9 @@ func TestTicketScanDuringGrowingCommit(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+
+			f.mine(ctx, t, tickets[:3]...)
+			f.mine(ctx, t, tickets[3:]...)
 
 			var got, want []chainhash.Hash
 			for _, i := range tc.want {
@@ -315,17 +319,21 @@ func (votingNetwork) Deployments(context.Context) (map[string]mondtypes.AgendaIn
 // started does not alter the votes.
 func TestVoteTreasuryPolicies(t *testing.T) {
 	const (
-		voteHeight = 200
-		inWindow   = 242 // the window of this expiry is 96 to 240
-		notYet     = 482 // 336 to 480
-		yes, no    = stake.TreasuryVoteYes, stake.TreasuryVoteNo
+		inWindow = 242 // the window of this expiry is 96 to 240
+		notYet   = 482 // 336 to 480
+		yes, no  = stake.TreasuryVoteYes, stake.TreasuryVoteNo
 	)
-	for _, policyChange := range []string{"", "tspend", "treasury key"} {
-		name := "no policy change"
-		if policyChange != "" {
-			name = policyChange + " policy change"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		policyChange string
+		height       int32
+	}{
+		{"no policy change", "", 200},
+		{"no tspend in its window", "", 300},
+		{"tspend policy change", "tspend", 200},
+		{"treasury key policy change", "treasury key", 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			f, teardown := ticketFixture(ctx, t, true, 0)
 			w := f.w
@@ -372,13 +380,18 @@ func TestVoteTreasuryPolicies(t *testing.T) {
 				hashes[0]: {byHash: yes, byKey: no},
 				hashes[1]: {byHash: no, byKey: no},
 			}
-
-			// The last winning ticket is not the wallet's.
-			winners := []*chainhash.Hash{&hashes[0], &hashes[1], {1}}
-			vote := func() error {
-				return w.VoteOnOwnedTickets(ctx, winners, &chainhash.Hash{2}, voteHeight)
+			if tc.height > inWindow {
+				want = map[chainhash.Hash]map[chainhash.Hash]stake.TreasuryVoteT{
+					hashes[0]: {}, hashes[1]: {},
+				}
 			}
-			switch policyChange {
+
+			// The first winning ticket is not the wallet's.
+			winners := []*chainhash.Hash{{1}, &hashes[0], &hashes[1]}
+			vote := func() error {
+				return w.VoteOnOwnedTickets(ctx, winners, &chainhash.Hash{2}, tc.height)
+			}
+			switch tc.policyChange {
 			case "":
 				if err := vote(); err != nil {
 					t.Error(err)
