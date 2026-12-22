@@ -953,3 +953,50 @@ func TestCancelledMixedSplitRecordsNoAddress(t *testing.T) {
 		t.Errorf("last returned children %d and %d, want %d and %d", ext, internal, extBefore, intBefore)
 	}
 }
+
+// failCommitDB rolls back every write transaction in place of its commit.
+type failCommitDB struct{ walletdb.DB }
+
+type failCommitTx struct{ walletdb.ReadWriteTx }
+
+func (db failCommitDB) BeginReadWriteTx() (walletdb.ReadWriteTx, error) {
+	tx, err := db.DB.BeginReadWriteTx()
+	if err != nil {
+		return nil, err
+	}
+	return failCommitTx{tx}, nil
+}
+
+func (tx failCommitTx) Commit() error {
+	if err := tx.ReadWriteTx.Rollback(); err != nil {
+		return err
+	}
+	return errAddressWrite
+}
+
+// TestFailedCommitSkipsAddress ensures that an address whose commit failed is
+// not returned, neither by the failed request nor by the next one, which
+// returns the address after it.
+func TestFailedCommitSkipsAddress(t *testing.T) {
+	ctx := context.Background()
+	w, teardown := addressLockWallet(ctx, t)
+	defer teardown()
+	next := func() uint32 {
+		addr, err := w.NewExternalAddress(ctx, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, child := addr.(BIP0044Address).Path()
+		return child
+	}
+	first := next()
+	db := w.db
+	w.db = failCommitDB{db}
+	if addr, err := w.NewExternalAddress(ctx, 0); !errors.Is(err, errAddressWrite) || addr != nil {
+		t.Errorf("failed commit: address %v, error %v, want none and %v", addr, err, errAddressWrite)
+	}
+	w.db = db
+	if got := next(); got != first+2 {
+		t.Errorf("child %d follows child %d and a failed commit, want %d", got, first, first+2)
+	}
+}
