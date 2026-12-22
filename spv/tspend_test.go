@@ -16,18 +16,29 @@ import (
 func TestGetInitStateDuringAddTSpend(t *testing.T) {
 	ctx := context.Background()
 	w := newTestWallet(t)
-	cached, arriving := wire.NewMsgTx(), wire.NewMsgTx()
-	arriving.Expiry = 1 // another hash
+	cached := wire.NewMsgTx()
 	if err := w.AddTSpend(*cached); err != nil {
 		t.Fatal(err)
 	}
 	rp, _ := connectRecordingPeer(t, false, cached.TxHash())
 
-	// Nothing orders this write with the read below.
+	// Nothing orders these writes with the lookups below. Both repeat, so
+	// that they overlap.
 	added := make(chan error, 1)
-	go func() { added <- w.AddTSpend(*arriving) }()
-	if err := (&Syncer{wallet: w}).GetInitState(ctx, rp); err != nil {
-		t.Fatal(err)
+	go func() {
+		var err error
+		for i := uint32(1); i <= 10000 && err == nil; i++ {
+			tx := wire.NewMsgTx()
+			tx.Expiry = i // another hash
+			err = w.AddTSpend(*tx)
+		}
+		added <- err
+	}()
+	s := &Syncer{wallet: w}
+	for range 100 {
+		if err := s.GetInitState(ctx, rp); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := <-added; err != nil {
 		t.Fatal(err)
