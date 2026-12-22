@@ -553,8 +553,9 @@ func (m *Manager) loadAccountInfo(ns walletdb.ReadBucket, account uint32) (*acco
 // more performant by simply returning the new account properties during the
 // change.
 func (m *Manager) AccountProperties(ns walletdb.ReadBucket, account uint32) (*AccountProperties, error) {
-	defer m.mtx.RUnlock()
-	m.mtx.RLock()
+	// Lock for writes: loadAccountInfo may cache the account.
+	defer m.mtx.Unlock()
+	m.mtx.Lock()
 
 	props := &AccountProperties{AccountNumber: account}
 
@@ -1847,14 +1848,18 @@ func (m *Manager) removeAccountPassphrase(ns walletdb.ReadWriteBucket, account u
 // protected by a per-account passphrase, and if so, whether the account is
 // currently locked or unlocked.
 func (m *Manager) AccountHasPassphrase(dbtx walletdb.ReadTx, account uint32) (hasPassphrase, unlocked bool) {
-	defer m.mtx.RUnlock()
-	m.mtx.RLock()
+	// Lock for writes: loadAccountInfo may cache the account.
+	defer m.mtx.Unlock()
+	m.mtx.Lock()
 
 	ns := dbtx.ReadBucket(waddrmgrBucketKey)
 
 	return m.accountHasPassphrase(ns, account)
 }
 
+// accountHasPassphrase is AccountHasPassphrase without the locking.
+//
+// This function MUST be called with the manager lock held for writes.
 func (m *Manager) accountHasPassphrase(ns walletdb.ReadBucket, account uint32) (hasPassphrase, unlocked bool) {
 	acctInfo, err := m.loadAccountInfo(ns, account)
 	if err != nil {
