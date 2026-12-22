@@ -353,6 +353,43 @@ func TestForUnspentUnexpiredTicketsStartHeight(t *testing.T) {
 	}
 }
 
+// TestForUnspentUnexpiredTicketsVoted ensures that a ticket below the tip of a
+// chain shorter than the scan's window is not returned once it has voted.
+func TestForUnspentUnexpiredTicketsVoted(t *testing.T) {
+	ctx := context.Background()
+	f, teardown := ticketFixture(ctx, t, false, 0)
+	defer teardown()
+
+	ticket := walletTicket(ctx, t, f)
+	f.mine(ctx, t, ticket)
+	f.mineEmpty(ctx, t, 1)
+	ticketHash, tipHash := ticket.TxHash(), f.tip.BlockHash()
+
+	check := func(name string, want ...chainhash.Hash) {
+		t.Helper()
+		var got []chainhash.Hash
+		err := f.w.ForUnspentUnexpiredTickets(ctx, func(hash *chainhash.Hash) error {
+			got = append(got, *hash)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: got tickets %v, want %v", name, got, want)
+		}
+	}
+	check("before the vote", ticketHash)
+
+	vote, err := createUnsignedVote(&ticketHash, ticket, int32(f.tip.Height), &tipHash,
+		stake.VoteBits{Bits: 1}, f.w.subsidyCache, f.cfg.Params, true, true, make([]byte, 20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mine(ctx, t, vote)
+	check("after the vote")
+}
+
 // votingNetwork reports no agendas and records the votes it is given.
 type votingNetwork struct{ publishNetwork }
 
