@@ -863,3 +863,56 @@ func TestCurrentAddressAndPersistSyncAccounts(t *testing.T) {
 		t.Fatalf("account %d address moved from %v to %v after a sync of account 0", acct, want, got)
 	}
 }
+
+// TestNextAddressDeferredInTx ensures that nextAddress refuses both a slice to
+// defer the update to and a transaction to write it in.
+func TestNextAddressDeferredInTx(t *testing.T) {
+	ctx := context.Background()
+	cfg := basicWalletConfig
+	w, teardown := testWallet(ctx, t, &cfg, nil)
+	defer teardown()
+	err := walletdb.Update(ctx, w.db, func(dbtx walletdb.ReadWriteTx) error {
+		var updates accountBranchChildUpdates
+		_, err := w.nextAddress(ctx, "", &updates, dbtx, "", 0, udb.ExternalBranch)
+		return err
+	})
+	if !errors.Is(err, errors.Bug) {
+		t.Errorf("nextAddress: %v, want %v", err, errors.Bug)
+	}
+}
+
+// TestDeferredUpdatesKeepHighestChild ensures that writing deferred updates
+// records the highest child index among them, also when a request between two
+// of them wrapped around to earlier addresses.
+func TestDeferredUpdatesKeepHighestChild(t *testing.T) {
+	ctx := context.Background()
+	cfg := basicWalletConfig
+	w, teardown := testWallet(ctx, t, &cfg, nil)
+	defer teardown()
+
+	var updates accountBranchChildUpdates
+	deferred := func() {
+		_, err := w.nextAddress(ctx, "", &updates, nil, "", 0, udb.InternalBranch,
+			WithGapPolicyIgnore())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range w.gapLimit {
+		deferred()
+	}
+	highest := updates[len(updates)-1].child
+	if _, err := w.NewChangeAddress(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	deferred()
+	if last := updates[len(updates)-1].child; last >= highest {
+		t.Fatalf("child %d follows child %d: the request did not wrap around", last, highest)
+	}
+	if err := updates.UpdateDB(ctx, w, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, internal := returnedChildren(ctx, t, w); internal != highest {
+		t.Errorf("last returned internal child %d, want %d", internal, highest)
+	}
+}
