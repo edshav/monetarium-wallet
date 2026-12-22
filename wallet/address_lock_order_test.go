@@ -440,18 +440,39 @@ func TestReturnedAddressRecorded(t *testing.T) {
 	}
 }
 
-// TestChangelessSendRecordsNoAddress ensures that a send without change, which
-// takes no address, records none as returned.
+// TestChangelessSendRecordsNoAddress ensures that a send or an unsigned
+// transaction without change, which takes no address, records none as returned.
 func TestChangelessSendRecordsNoAddress(t *testing.T) {
-	forEachCoin(t, []coinOp{{"send", func(ctx context.Context, w *Wallet, ct cointype.CoinType) error {
+	// A whole wallet output, which also pays the fee.
+	outputs := func(w *Wallet, ct cointype.CoinType) ([]*wire.TxOut, error) {
 		addr, err := stdaddr.NewAddressPubKeyHashEcdsaSecp256k1V0(make([]byte, 20), w.chainParams)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		// A whole wallet output, which also pays the fee.
-		_, err = w.SendOutputs(ctx, []*wire.TxOut{coinOutput(addr, ct, 1000)}, 0, 0, 1, 0)
-		return err
-	}}}, func(t *testing.T, op coinOp, ct cointype.CoinType) {
+		return []*wire.TxOut{coinOutput(addr, ct, 1000)}, nil
+	}
+	forEachCoin(t, []coinOp{
+		{"send", func(ctx context.Context, w *Wallet, ct cointype.CoinType) error {
+			outs, err := outputs(w, ct)
+			if err != nil {
+				return err
+			}
+			_, err = w.SendOutputs(ctx, outs, 0, 0, 1, 0)
+			return err
+		}},
+		{"author", func(ctx context.Context, w *Wallet, ct cointype.CoinType) error {
+			outs, err := outputs(w, ct)
+			if err != nil {
+				return err
+			}
+			tx, err := w.NewUnsignedTransactionWithSFFA(ctx, outs, cointype.Zero(), 0, 1,
+				OutputSelectionAlgorithmDefault, nil, nil, 0)
+			if err == nil && tx.ChangeIndex >= 0 {
+				return errors.New("the transaction has change")
+			}
+			return err
+		}},
+	}, func(t *testing.T, op coinOp, ct cointype.CoinType) {
 		ctx := context.Background()
 		w, teardown := addressLockWallet(ctx, t)
 		defer teardown()
