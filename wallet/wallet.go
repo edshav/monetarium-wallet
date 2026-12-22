@@ -7065,15 +7065,14 @@ func (w *Wallet) IsVSPTicketConfirmed(ctx context.Context, ticketHash *chainhash
 }
 
 // ForUnspentUnexpiredTickets performs a function on every unexpired and unspent
-// ticket from the wallet.
+// ticket from the wallet.  The function is called without a database
+// transaction open, and may open its own.
 func (w *Wallet) ForUnspentUnexpiredTickets(ctx context.Context,
 	f func(hash *chainhash.Hash) error) error {
 
 	params := w.ChainParams()
 
-	// Quietly collect any errors returned by f to ensure f is called on every
-	// ticket. All errors are returned to the caller at the end.
-	var errs []error
+	var hashes []chainhash.Hash
 	iter := func(ticketSummaries []*TicketSummary, _ *wire.BlockHeader) (bool, error) {
 		for _, ticketSummary := range ticketSummaries {
 			switch ticketSummary.Status {
@@ -7084,12 +7083,7 @@ func (w *Wallet) ForUnspentUnexpiredTickets(ctx context.Context,
 				continue
 			}
 
-			ticketHash := *ticketSummary.Ticket.Hash
-			err := f(&ticketHash)
-			if err != nil {
-				errs = append(errs, err)
-				continue
-			}
+			hashes = append(hashes, *ticketSummary.Ticket.Hash)
 		}
 
 		return false, nil
@@ -7102,9 +7096,30 @@ func (w *Wallet) ForUnspentUnexpiredTickets(ctx context.Context,
 	startBlock := NewBlockIdentifierFromHeight(startBlockNum)
 	endBlock := NewBlockIdentifierFromHeight(blockHeight)
 
-	err := w.GetTickets(ctx, iter, startBlock, endBlock)
-	if err != nil {
-		errs = append(errs, err)
+	scanErr := w.GetTickets(ctx, iter, startBlock, endBlock)
+
+	// Call f only after the read transaction of GetTickets ended, as f may
+	// open its own.  A commit which grows the database waits for the first
+	// one, and the second one waits for that commit.
+	//
+	// Quietly collect any errors returned by f to ensure f is called on every
+	// ticket, unless ctx is done. All errors are returned to the caller at the
+	// end.
+	var errs []error
+	for i := range hashes {
+		if ctx.Err() != nil {
+			if scanErr == nil {
+				scanErr = ctx.Err()
+			}
+			break
+		}
+		err := f(&hashes[i])
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if scanErr != nil {
+		errs = append(errs, scanErr)
 	}
 
 	return errors.Join(errs...)
