@@ -315,12 +315,29 @@ func TestDiscoveryCanceledLoad(t *testing.T) {
 	}
 }
 
+// TestDiscoveryReplacedBackend ensures that a discovery loads the filter of the
+// wallet's current backend, not of the one it was started with.
+func TestDiscoveryReplacedBackend(t *testing.T) {
+	ctx := context.Background()
+	w, used, _ := discoveryWallet(ctx, t)
+	old := runningWallet(ctx, t, w, used)
+	old.useChildren(t, w, 0, 10, 30)
+	n := runningWallet(ctx, t, w, used)
+
+	err := w.DiscoverActiveAddresses(ctx, old, &w.chainParams.GenesisHash, false, w.GapLimit())
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.checkNextWatched(ctx, t, w, 0)
+}
+
 // TestDiscoveryDuringSync ensures that a discovery loads no filter while the
 // wallet has blocks to rescan: a sync loads all of them after its discovery.
 func TestDiscoveryDuringSync(t *testing.T) {
 	ctx := context.Background()
 	w, used, _ := discoveryWallet(ctx, t)
 	n := &discoveryNetwork{usedAddressNetwork: used, watched: make(map[string]bool)}
+	w.SetNetworkBackend(n)
 	n.useChildren(t, w, 0, 10, 30)
 	f := &vspPaymentFixture{w: w, cfg: basicWalletConfig,
 		tip: basicWalletConfig.Params.GenesisBlock.Header}
