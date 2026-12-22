@@ -880,3 +880,39 @@ func TestNextAddressDeferredInTx(t *testing.T) {
 		t.Errorf("nextAddress: %v, want %v", err, errors.Bug)
 	}
 }
+
+// TestDeferredUpdatesKeepHighestChild ensures that writing deferred updates
+// records the highest child index among them, also when a request between two
+// of them wrapped around to earlier addresses.
+func TestDeferredUpdatesKeepHighestChild(t *testing.T) {
+	ctx := context.Background()
+	cfg := basicWalletConfig
+	w, teardown := testWallet(ctx, t, &cfg, nil)
+	defer teardown()
+
+	var updates accountBranchChildUpdates
+	deferred := func() {
+		_, err := w.nextAddress(ctx, "", &updates, nil, "", 0, udb.InternalBranch,
+			WithGapPolicyIgnore())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range w.gapLimit {
+		deferred()
+	}
+	highest := updates[len(updates)-1].child
+	if _, err := w.NewChangeAddress(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	deferred()
+	if last := updates[len(updates)-1].child; last >= highest {
+		t.Fatalf("child %d follows child %d: the request did not wrap around", last, highest)
+	}
+	if err := updates.UpdateDB(ctx, w, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, internal := returnedChildren(ctx, t, w); internal != highest {
+		t.Errorf("last returned internal child %d, want %d", internal, highest)
+	}
+}
