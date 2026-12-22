@@ -23,17 +23,27 @@ import (
 	"github.com/monetarium/monetarium-wallet/wallet/walletdb"
 )
 
-// readTxDB calls opened, once, with the first read transaction open.
+// readTxDB calls opened after opening each read transaction and closing before
+// ending it.
 type readTxDB struct {
 	walletdb.DB
-	once   sync.Once
-	opened func()
+	opened, closing func()
 }
 
-func (db *readTxDB) BeginReadTx() (walletdb.ReadTx, error) {
+func (db readTxDB) BeginReadTx() (walletdb.ReadTx, error) {
 	tx, err := db.DB.BeginReadTx()
-	db.once.Do(db.opened)
-	return tx, err
+	db.opened()
+	return hookedReadTx{tx, db.closing}, err
+}
+
+type hookedReadTx struct {
+	walletdb.ReadTx
+	closing func()
+}
+
+func (tx hookedReadTx) Rollback() error {
+	tx.closing()
+	return tx.ReadTx.Rollback()
 }
 
 // TestListUnspentDuringChainSwitch ensures that ListUnspent does not deadlock
@@ -45,7 +55,8 @@ func TestListUnspentDuringChainSwitch(t *testing.T) {
 	cfg := basicWalletConfig
 	w, teardown := testWallet(ctx, t, &cfg, nil)
 
-	// Each coin type gets one locked and one unlocked output.
+	// Each coin type gets one locked and one unlocked output.  The locked
+	// index differs, so an outpoint is not told by its index alone.
 	want := make(map[string]bool) // txid:vout
 	for _, ct := range []cointype.CoinType{cointype.CoinTypeVAR, 1} {
 		addr, err := w.NewInternalAddress(ctx, 0)
@@ -66,8 +77,8 @@ func TestListUnspentDuringChainSwitch(t *testing.T) {
 			t.Fatal(err)
 		}
 		hash := tx.TxHash()
-		w.LockOutpoint(&hash, 0)
-		want[fmt.Sprintf("%v:1", hash)] = true
+		w.LockOutpoint(&hash, uint32(ct))
+		want[fmt.Sprintf("%v:%d", hash, 1-ct)] = true
 	}
 
 	// Enough blocks for a single commit to outgrow the memory map.
@@ -106,12 +117,9 @@ func TestListUnspentDuringChainSwitch(t *testing.T) {
 
 	// With the read transaction of ListUnspent open, start the ChainSwitch and
 	// go on only when one of the two holds the mutex.
+	db := w.db
 	switched := make(chan error, 1)
-	w.db = &readTxDB{DB: w.db, opened: func() {
-		if w.lockedOutpointMu.TryLock() {
-			w.lockedOutpointMu.Unlock()
-			t.Error("ListUnspent opened a read transaction without holding lockedOutpointMu")
-		}
+	w.db = readTxDB{DB: db, closing: func() {}, opened: sync.OnceFunc(func() {
 		go func() {
 			var forest SidechainForest
 			_, err := w.ChainSwitch(ctx, &forest, chain, nil)
@@ -121,7 +129,7 @@ func TestListUnspentDuringChainSwitch(t *testing.T) {
 			w.lockedOutpointMu.Unlock()
 			runtime.Gosched()
 		}
-	}}
+	})}
 
 	listed := make(chan error, 1)
 	got := make(map[string]bool)
@@ -156,5 +164,17 @@ func TestListUnspentDuringChainSwitch(t *testing.T) {
 	}
 	if size := dbSize(); size <= sizeBefore {
 		t.Fatalf("database did not grow (%d bytes, then %d): the test needs more blocks", sizeBefore, size)
+	}
+
+	// With nothing else running, only ListUnspent can hold the mutex at the end
+	// of its read transaction.
+	w.db = readTxDB{DB: db, opened: func() {}, closing: func() {
+		if w.lockedOutpointMu.TryLock() {
+			w.lockedOutpointMu.Unlock()
+			t.Error("ListUnspent read the locked outpoints without holding lockedOutpointMu")
+		}
+	}}
+	if _, err := w.ListUnspent(ctx, 0, 9999999, nil, "", nil); err != nil {
+		t.Fatal(err)
 	}
 }
