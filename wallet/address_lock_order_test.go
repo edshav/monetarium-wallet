@@ -46,33 +46,37 @@ func addressLockWallet(ctx context.Context, t *testing.T) (w *Wallet, teardown f
 		tx.AddTxOut(coinOutput(addr, cointype.CoinType(i%2), 1000))
 		txs = append(txs, tx)
 	}
-	var forest SidechainForest
-	prev := cfg.Params.GenesisBlock.Header
-	for i := range 2 {
-		header := wire.BlockHeader{
-			PrevBlock: prev.BlockHash(),
-			VoteBits:  1,
-			Bits:      cfg.Params.PowLimitBits,
-			SBits:     2e8,
-			Height:    prev.Height + 1,
-			Timestamp: prev.Timestamp.Add(time.Minute),
-		}
-		filter, err := blockcf2.Regular(&wire.MsgBlock{Header: header}, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		hash := header.BlockHash()
-		relevant := make(map[chainhash.Hash][]*wire.MsgTx)
-		if i == 0 {
-			relevant[hash] = txs
-		}
-		chain := []*BlockNode{NewBlockNode(&header, &hash, filter)}
-		if _, err := w.ChainSwitch(ctx, &forest, chain, relevant); err != nil {
-			t.Fatal(err)
-		}
-		prev = header
-	}
+	attachBlock(ctx, t, w, txs...)
+	attachBlock(ctx, t, w)
 	return w, teardown
+}
+
+// attachBlock extends the main chain of w by a block with these transactions.
+func attachBlock(ctx context.Context, t *testing.T, w *Wallet, txs ...*wire.MsgTx) {
+	t.Helper()
+	tip, _ := w.MainChainTip(ctx)
+	prev, err := w.BlockHeader(ctx, &tip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := wire.BlockHeader{
+		PrevBlock: tip,
+		VoteBits:  1,
+		Bits:      w.chainParams.PowLimitBits,
+		SBits:     2e8,
+		Height:    prev.Height + 1,
+		Timestamp: prev.Timestamp.Add(time.Minute),
+	}
+	filter, err := blockcf2.Regular(&wire.MsgBlock{Header: header}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := header.BlockHash()
+	var forest SidechainForest
+	chain := []*BlockNode{NewBlockNode(&header, &hash, filter)}
+	if _, err := w.ChainSwitch(ctx, &forest, chain, map[chainhash.Hash][]*wire.MsgTx{hash: txs}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // coinOutput returns an output paying a whole number of coins to addr.
@@ -108,17 +112,25 @@ func authorCoins(ctx context.Context, w *Wallet, ct cointype.CoinType) error {
 }
 
 func consolidateCoins(ctx context.Context, w *Wallet, ct cointype.CoinType) error {
-	_, err := w.ConsolidateWithCoinType(ctx, 10, 0, nil, ct)
+	return consolidateFrom(ctx, w, ct, 0)
+}
+
+func consolidateFrom(ctx context.Context, w *Wallet, ct cointype.CoinType, account uint32) error {
+	_, err := w.ConsolidateWithCoinType(ctx, 10, account, nil, ct)
 	return err
 }
 
 func multisigCoins(ctx context.Context, w *Wallet, ct cointype.CoinType) error {
+	return multisigFrom(ctx, w, ct, 0)
+}
+
+func multisigFrom(ctx context.Context, w *Wallet, ct cointype.CoinType, account uint32) error {
 	// The compressed generator point serves as the only key.
 	pubKey := []byte{0x02,
 		0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87, 0x0b, 0x07,
 		0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b, 0x16, 0xf8, 0x17, 0x98}
 	ska := cointype.NewSKAAmount(new(big.Int).Mul(big.NewInt(100), big.NewInt(1e18)))
-	_, _, _, err := w.CreateMultisigTx(ctx, 0, 100e8, ska, [][]byte{pubKey}, 1, 1, ct)
+	_, _, _, err := w.CreateMultisigTx(ctx, account, 100e8, ska, [][]byte{pubKey}, 1, 1, ct)
 	return err
 }
 
@@ -349,8 +361,8 @@ func (tx lockOrderTx) Commit() error {
 }
 
 // nestedReadDB fails the test when a read transaction is opened inside of
-// another transaction: it waits behind a commit that waits for the outer one.
-// Only one goroutine may use the wallet.
+// another transaction.  Inside of a read transaction, it would wait behind a
+// commit that waits for the outer one.  Only one goroutine may use the wallet.
 type nestedReadDB struct {
 	walletdb.DB
 	t    *testing.T
@@ -1070,8 +1082,8 @@ func TestMixedSplitDuringGrowingCommit(t *testing.T) {
 	waitBoth(t, teardown, [2]string{"mixed split", "NewExternalAddress"}, done)
 }
 
-// TestVotingAccountGetsNoChange ensures that no operation takes a change address
-// of an imported voting account.
+// TestVotingAccountGetsNoChange ensures that sends, mixed splits, consolidation
+// and multisig sends take no change address of an imported voting account.
 func TestVotingAccountGetsNoChange(t *testing.T) {
 	// The timeout only ends a mix whose split took a change address.
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -1088,6 +1100,19 @@ func TestVotingAccountGetsNoChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Consolidation and multisig sends take change for the account they spend
+	// from, so it needs two outputs of each coin.
+	fund := wire.NewMsgTx()
+	fund.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: chainhash.Hash{7}}, 0, nil))
+	for i := range cointype.CoinType(4) {
+		addr, err := w.nextAddress(ctx, "", nil, nil, "", voting, udb.ExternalBranch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fund.AddTxOut(coinOutput(addr, i%2, 1000))
+	}
+	attachBlock(ctx, t, w, fund)
+	attachBlock(ctx, t, w)
 	addr, err := stdaddr.NewAddressPubKeyHashEcdsaSecp256k1V0(make([]byte, 20), w.chainParams)
 	if err != nil {
 		t.Fatal(err)
@@ -1115,6 +1140,10 @@ func TestVotingAccountGetsNoChange(t *testing.T) {
 			}, 1e8)
 			return err
 		}},
+		{"consolidate/VAR", func() error { return consolidateFrom(ctx, w, cointype.CoinTypeVAR, voting) }},
+		{"consolidate/SKA1", func() error { return consolidateFrom(ctx, w, 1, voting) }},
+		{"multisig/VAR", func() error { return multisigFrom(ctx, w, cointype.CoinTypeVAR, voting) }},
+		{"multisig/SKA1", func() error { return multisigFrom(ctx, w, 1, voting) }},
 		{"change address", func() error {
 			_, err := w.NewChangeAddress(ctx, voting)
 			return err

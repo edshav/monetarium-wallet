@@ -790,9 +790,13 @@ func (w *Wallet) NewInternalAddress(ctx context.Context, account uint32, callOpt
 // waits for the outer one to end.
 func (w *Wallet) notVotingAcct(ctx context.Context, op errors.Op, maybeDBTX walletdb.ReadTx, account uint32) error {
 	if maybeDBTX == nil {
-		return walletdb.View(ctx, w.db, func(dbtx walletdb.ReadTx) error {
+		err := walletdb.View(ctx, w.db, func(dbtx walletdb.ReadTx) error {
 			return w.notVotingAcct(ctx, op, dbtx, account)
 		})
+		if err != nil {
+			return errors.E(op, err)
+		}
+		return nil
 	}
 	props, err := w.manager.AccountProperties(maybeDBTX.ReadBucket(waddrmgrNamespaceKey), account)
 	if err != nil {
