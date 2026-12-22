@@ -22,8 +22,8 @@ func TestGetInitStateDuringAddTSpend(t *testing.T) {
 	}
 	rp, _ := connectRecordingPeer(t, false, cached.TxHash())
 
-	// Nothing orders these writes with the lookups below. Both repeat, so
-	// that they overlap.
+	// Only the lock is meant to order these writes and the lookups below.
+	// Both repeat, so that they overlap.
 	added := make(chan error, 1)
 	go func() {
 		var err error
