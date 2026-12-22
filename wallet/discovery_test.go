@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jrick/bitset"
 	"github.com/monetarium/monetarium-node/hdkeychain"
 	"github.com/monetarium/monetarium-node/txscript/stdaddr"
 	"github.com/monetarium/monetarium-node/wire"
@@ -233,6 +234,10 @@ func TestDiscoveryWatchesAddresses(t *testing.T) {
 	// The search finds it only with usage in the first 20 children too.
 	n.useChildren(t, w, 0, 10, 30)
 	n.useChildren(t, w, imported, 10, 30)
+	// Move the default account by more than one batch of 256 addresses.
+	for child := uint32(50); child <= 330; child += w.GapLimit() {
+		n.useChildren(t, w, 0, child)
+	}
 
 	err := w.DiscoverActiveAddresses(ctx, n, &w.chainParams.GenesisHash, true, w.GapLimit())
 	if err != nil {
@@ -308,6 +313,14 @@ func TestDiscoveryCanceledLoad(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("discovery canceled during the filter load: %v, want %v", err, context.Canceled)
 	}
+	// Outside of a discovery an interrupted load is not an error.
+	canceled, cancel = context.WithCancel(ctx)
+	defer cancel()
+	n.cancel = cancel
+	attachBlock(canceled, t, w)
+	if canceled.Err() == nil {
+		t.Fatal("the block loaded no filter")
+	}
 	n.cancel = nil
 	attachBlock(ctx, t, w)
 	for _, acct := range accounts {
@@ -315,16 +328,28 @@ func TestDiscoveryCanceledLoad(t *testing.T) {
 	}
 }
 
+// replacingNetwork makes next the backend of w when a discovery queries it.
+type replacingNetwork struct {
+	*discoveryNetwork
+	w    *Wallet
+	next NetworkBackend
+}
+
+func (n *replacingNetwork) UsedAddresses(ctx context.Context, addrs []stdaddr.Address) (bitset.Bytes, error) {
+	n.w.SetNetworkBackend(n.next)
+	return n.discoveryNetwork.UsedAddresses(ctx, addrs)
+}
+
 // TestDiscoveryReplacedBackend ensures that a discovery loads the filter of the
-// wallet's current backend, not of the one it was started with.
+// wallet's current backend when it changed after the discovery began.
 func TestDiscoveryReplacedBackend(t *testing.T) {
 	ctx := context.Background()
 	w, used, _ := discoveryWallet(ctx, t)
-	old := runningWallet(ctx, t, w, used)
-	old.useChildren(t, w, 0, 10, 30)
 	n := runningWallet(ctx, t, w, used)
+	old := runningWallet(ctx, t, w, used)
+	n.useChildren(t, w, 0, 10, 30)
 
-	err := w.DiscoverActiveAddresses(ctx, old, &w.chainParams.GenesisHash, false, w.GapLimit())
+	err := w.DiscoverActiveAddresses(ctx, &replacingNetwork{old, w, n}, &w.chainParams.GenesisHash, false, w.GapLimit())
 	if err != nil {
 		t.Fatal(err)
 	}
