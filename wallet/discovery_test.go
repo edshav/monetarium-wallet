@@ -313,7 +313,8 @@ func TestDiscoveryCanceledLoad(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("discovery canceled during the filter load: %v, want %v", err, context.Canceled)
 	}
-	// Outside of a discovery an interrupted load is not an error.
+	// This backend ignores the context, so a load interrupted outside of a
+	// discovery returns no error.
 	canceled, cancel = context.WithCancel(ctx)
 	defer cancel()
 	n.cancel = cancel
