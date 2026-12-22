@@ -774,8 +774,7 @@ func TestPurchaseVotingAccountRecorded(t *testing.T) {
 	}
 }
 
-// failPutDB fails the writes of returned child indexes for which fail returns
-// true.
+// failPutDB fails the writes made by UpdateDB for which fail returns true.
 type failPutDB struct {
 	walletdb.DB
 	fail func() bool
@@ -819,7 +818,7 @@ func (b failPutBucket) Put(key, value []byte) error {
 }
 
 // TestAddressWriteError ensures that an operation whose returned address cannot
-// be recorded fails, and records no transaction.
+// be recorded fails, and that a transaction paying to it is not recorded.
 func TestAddressWriteError(t *testing.T) {
 	markFails := func() bool { return inCallers(".(*Manager).MarkReturnedChildIndex") }
 	forEachCoin(t, []coinOp{
@@ -928,10 +927,11 @@ func (tx authoredReadTx) Rollback() error {
 }
 
 // TestCancelledMixedSplitRecordsNoAddress ensures that a ticket purchase whose
-// split is not mixed records no change address, which would mean that the
-// address was written inside of the read transaction the split is authored in.
+// split is not mixed records no change address: neither inside of the read
+// transaction the split is authored in, nor after the mix fails.
 func TestCancelledMixedSplitRecordsNoAddress(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	// The timeout only ends a mix whose split took no change address.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	p := newPurchaseFixture(ctx, t)
 	p.pastSVH(ctx, t)
