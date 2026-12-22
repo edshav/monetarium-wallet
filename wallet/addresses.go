@@ -749,7 +749,7 @@ func (w *Wallet) NewExternalAddress(ctx context.Context, account uint32, callOpt
 	const op errors.Op = "wallet.NewExternalAddress"
 
 	// Imported voting accounts must not be used for normal transactions.
-	if err := w.notVotingAcct(ctx, op, account); err != nil {
+	if err := w.notVotingAcct(ctx, op, nil, account); err != nil {
 		return nil, err
 	}
 
@@ -773,7 +773,7 @@ func (w *Wallet) NewInternalAddress(ctx context.Context, account uint32, callOpt
 	const op errors.Op = "wallet.NewInternalAddress"
 
 	// Imported voting accounts must not be used for normal transactions.
-	if err := w.notVotingAcct(ctx, op, account); err != nil {
+	if err := w.notVotingAcct(ctx, op, nil, account); err != nil {
 		return nil, err
 	}
 
@@ -784,30 +784,42 @@ func (w *Wallet) NewInternalAddress(ctx context.Context, account uint32, callOpt
 
 // notVotingAcct errors if an account is a special voting type. This account
 // should not be used to receive funds.
-func (w *Wallet) notVotingAcct(ctx context.Context, op errors.Op, account uint32) error {
-	var accountType uint8
-	if err := walletdb.View(ctx, w.db, func(dbtx walletdb.ReadTx) error {
-		ns := dbtx.ReadBucket(waddrmgrNamespaceKey)
-		props, err := w.manager.AccountProperties(ns, account)
+//
+// A caller inside of a database transaction must pass it as maybeDBTX.  A read
+// transaction opened inside of another one deadlocks with a commit that already
+// waits for the outer one to end.
+func (w *Wallet) notVotingAcct(ctx context.Context, op errors.Op, maybeDBTX walletdb.ReadTx, account uint32) error {
+	if maybeDBTX == nil {
+		err := walletdb.View(ctx, w.db, func(dbtx walletdb.ReadTx) error {
+			return w.notVotingAcct(ctx, op, dbtx, account)
+		})
 		if err != nil {
-			return err
+			return errors.E(op, err)
 		}
-		accountType = props.AccountType
 		return nil
-	}); err != nil {
+	}
+	props, err := w.manager.AccountProperties(maybeDBTX.ReadBucket(waddrmgrNamespaceKey), account)
+	if err != nil {
 		return errors.E(op, err)
 	}
-	if udb.IsImportedVoting(accountType) {
+	if udb.IsImportedVoting(props.AccountType) {
 		return errors.E(op, errors.Invalid, "cannot use voting accounts for normal transactions")
 	}
 	return nil
 }
 
-func (w *Wallet) newChangeAddress(ctx context.Context, op errors.Op, updates *accountBranchChildUpdates,
-	maybeDBTX walletdb.ReadWriteTx, accountName string, account uint32, gap gapPolicy) (stdaddr.Address, error) {
+// newChangeAddress returns an internal address for change.  A caller inside of a
+// read transaction must pass it as readTx, and a slice of updates.  See
+// nextAddress for updates and maybeDBTX.
+func (w *Wallet) newChangeAddress(ctx context.Context, op errors.Op, readTx walletdb.ReadTx,
+	updates *accountBranchChildUpdates, maybeDBTX walletdb.ReadWriteTx, accountName string,
+	account uint32, gap gapPolicy) (stdaddr.Address, error) {
 
+	if maybeDBTX != nil {
+		readTx = maybeDBTX
+	}
 	// Imported voting accounts must not be used for change.
-	if err := w.notVotingAcct(ctx, op, account); err != nil {
+	if err := w.notVotingAcct(ctx, op, readTx, account); err != nil {
 		return nil, err
 	}
 
@@ -828,7 +840,7 @@ func (w *Wallet) newChangeAddress(ctx context.Context, op errors.Op, updates *ac
 func (w *Wallet) NewChangeAddress(ctx context.Context, account uint32) (stdaddr.Address, error) {
 	const op errors.Op = "wallet.NewChangeAddress"
 	accountName, _ := w.AccountName(ctx, account)
-	return w.newChangeAddress(ctx, op, nil, nil, accountName, account, gapPolicyWrap)
+	return w.newChangeAddress(ctx, op, nil, nil, nil, accountName, account, gapPolicyWrap)
 }
 
 // BIP0044BranchNextIndexes returns the next external and internal branch child
@@ -970,6 +982,7 @@ func (w *Wallet) ImportedAddresses(ctx context.Context, account string) (_ []Kno
 }
 
 type p2PKHChangeSource struct {
+	readTx    walletdb.ReadTx // the open read transaction, if any
 	updates   *accountBranchChildUpdates
 	dbtx      walletdb.ReadWriteTx
 	account   uint32
@@ -980,7 +993,7 @@ type p2PKHChangeSource struct {
 
 func (src *p2PKHChangeSource) Script() ([]byte, uint16, error) {
 	const accountName = "" // not returned, so can be faked.
-	changeAddress, err := src.wallet.newChangeAddress(src.ctx, "", src.updates,
+	changeAddress, err := src.wallet.newChangeAddress(src.ctx, "", src.readTx, src.updates,
 		src.dbtx, accountName, src.account, src.gapPolicy)
 	if err != nil {
 		return nil, 0, err
@@ -996,6 +1009,7 @@ func (src *p2PKHChangeSource) ScriptSize() int {
 // p2PKHTreasuryChangeSource is the change source that shall be used when there
 // is change on an OP_TADD treasury send.
 type p2PKHTreasuryChangeSource struct {
+	readTx    walletdb.ReadTx // the open read transaction, if any
 	updates   *accountBranchChildUpdates
 	dbtx      walletdb.ReadWriteTx
 	account   uint32
@@ -1008,7 +1022,7 @@ type p2PKHTreasuryChangeSource struct {
 // interface.
 func (src *p2PKHTreasuryChangeSource) Script() ([]byte, uint16, error) {
 	const accountName = "" // not returned, so can be faked.
-	changeAddress, err := src.wallet.newChangeAddress(src.ctx, "", src.updates,
+	changeAddress, err := src.wallet.newChangeAddress(src.ctx, "", src.readTx, src.updates,
 		src.dbtx, accountName, src.account, src.gapPolicy)
 	if err != nil {
 		return nil, 0, err
