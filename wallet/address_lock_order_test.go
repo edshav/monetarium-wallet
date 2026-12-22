@@ -6,6 +6,7 @@ package wallet
 
 import (
 	"context"
+	"encoding/binary"
 	"math/big"
 	"strings"
 	"sync"
@@ -1083,7 +1084,8 @@ func TestMixedSplitDuringGrowingCommit(t *testing.T) {
 }
 
 // TestVotingAccountGetsNoChange ensures that sends, mixed splits, consolidation
-// and multisig sends take no change address of an imported voting account.
+// and multisig sends take no change address of an imported voting account, and
+// that a requested address is none of its addresses either.
 func TestVotingAccountGetsNoChange(t *testing.T) {
 	// The timeout only ends a mix whose split took a change address.
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -1148,6 +1150,14 @@ func TestVotingAccountGetsNoChange(t *testing.T) {
 			_, err := w.NewChangeAddress(ctx, voting)
 			return err
 		}},
+		{"internal address", func() error {
+			_, err := w.NewInternalAddress(ctx, voting)
+			return err
+		}},
+		{"external address", func() error {
+			_, err := w.NewExternalAddress(ctx, voting)
+			return err
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := tc.run()
@@ -1155,6 +1165,91 @@ func TestVotingAccountGetsNoChange(t *testing.T) {
 				t.Errorf("got error %v, want a refused voting account", err)
 			}
 		})
+	}
+}
+
+// TestUnreadableChangeAccount ensures that no change address is taken of an
+// account whose type cannot be read.
+func TestUnreadableChangeAccount(t *testing.T) {
+	// The timeout only ends a mix whose split took a change address.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	w, teardown := addressLockWallet(ctx, t)
+	defer teardown()
+	w.accountGapLimit = 1 // allow one account without history
+	account, err := w.NextAccount(ctx, "change")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = walletdb.Update(ctx, w.db, func(dbtx walletdb.ReadWriteTx) error {
+		accounts := dbtx.ReadWriteBucket(waddrmgrNamespaceKey).NestedReadWriteBucket([]byte("acct"))
+		return accounts.Delete(binary.LittleEndian.AppendUint32(nil, account))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := stdaddr.NewAddressPubKeyHashEcdsaSecp256k1V0(make([]byte, 20), w.chainParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func(ct cointype.CoinType) error {
+		_, err := w.SendOutputs(ctx, []*wire.TxOut{coinOutput(addr, ct, 100)}, 0, account, 1, -1)
+		return err
+	}
+	for _, tc := range []struct {
+		name string
+		run  func() error
+	}{
+		{"send/VAR", func() error { return send(cointype.CoinTypeVAR) }},
+		{"send/SKA1", func() error { return send(1) }},
+		{"mixed split", func() error {
+			_, _, err := w.mixedSplit(ctx, &PurchaseTicketsRequest{
+				Count: 1, MinConf: 1, Mixing: true, ChangeAccount: account,
+			}, 1e8)
+			return err
+		}},
+		{"change address", func() error {
+			_, err := w.NewChangeAddress(ctx, account)
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, before, err := w.BIP0044BranchNextIndexes(ctx, account)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.run(); !errors.Is(err, errors.IO) {
+				t.Errorf("got error %v, want an I/O error", err)
+			}
+			_, after, err := w.BIP0044BranchNextIndexes(ctx, account)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after != before {
+				t.Errorf("next change child %d, want %d", after, before)
+			}
+		})
+	}
+}
+
+// failReadDB opens no read transaction.
+type failReadDB struct{ walletdb.DB }
+
+func (failReadDB) BeginReadTx() (walletdb.ReadTx, error) {
+	return nil, errors.E(errors.IO, "no read transaction")
+}
+
+// TestAddressRequestReadError ensures that the error of an address request
+// names the request when the account cannot be checked.
+func TestAddressRequestReadError(t *testing.T) {
+	ctx := context.Background()
+	w, teardown := addressLockWallet(ctx, t)
+	defer teardown()
+	w.db = failReadDB{w.db}
+	_, err := w.NewExternalAddress(ctx, 0)
+	var e *errors.Error
+	if !errors.As(err, &e) || e.Op != "wallet.NewExternalAddress" || !errors.Is(err, errors.IO) {
+		t.Errorf("got error %v, want an I/O error of wallet.NewExternalAddress", err)
 	}
 }
 
