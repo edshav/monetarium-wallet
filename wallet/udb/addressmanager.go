@@ -534,6 +534,7 @@ func (m *Manager) loadAccountInfo(ns walletdb.ReadBucket, account uint32) (*acco
 		}
 
 		acctKeyPriv, err := hdkeychain.NewKeyFromString(string(decrypted), m.chainParams)
+		zero(decrypted)
 		if err != nil {
 			return nil, errors.E(errors.IO, err)
 		}
@@ -858,6 +859,7 @@ func (m *Manager) UpgradeToSLIP0044CoinType(dbtx walletdb.ReadWriteTx) error {
 			return errors.E(errors.Crypto, errors.Errorf("decrypt SLIP0044 account 0 xpriv: %v", err))
 		}
 		acctExtPrivKey, err = hdkeychain.NewKeyFromString(string(acctExtPrivKeyStr), m.chainParams)
+		zero(acctExtPrivKeyStr)
 		if err != nil {
 			return errors.E(errors.IO, err)
 		}

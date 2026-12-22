@@ -1255,6 +1255,109 @@ func TestManager(t *testing.T) {
 	testManagerAPI(ctx, tc)
 }
 
+// recordingCryptoKey records every plaintext its Decrypt returns, and spoils
+// the plaintext first when corrupt is set.
+type recordingCryptoKey struct {
+	EncryptorDecryptor
+	corrupt   bool
+	decrypted [][]byte // the returned slices themselves
+	plaintext []string // copies of their contents
+}
+
+func (k *recordingCryptoKey) Decrypt(in []byte) ([]byte, error) {
+	out, err := k.EncryptorDecryptor.Decrypt(in)
+	if err != nil {
+		return nil, err
+	}
+	if k.corrupt {
+		out[len(out)-1] ^= 1
+	}
+	k.decrypted = append(k.decrypted, out)
+	k.plaintext = append(k.plaintext, string(out))
+	return out, nil
+}
+
+// TestDecryptedAccountKeyZeroed ensures that the decrypted account xpriv is
+// zeroed after it is parsed, whether or not parsing succeeds, and that the
+// parsed key is unaffected by the zeroing.
+func TestDecryptedAccountKeyZeroed(t *testing.T) {
+	t.Parallel()
+
+	load := func(m *Manager, dbtx walletdb.ReadWriteTx) error {
+		_, err := m.AccountProperties(dbtx.ReadBucket(waddrmgrBucketKey), 0)
+		return err
+	}
+	upgrade := func(m *Manager, dbtx walletdb.ReadWriteTx) error {
+		return m.UpgradeToSLIP0044CoinType(dbtx)
+	}
+	tests := []struct {
+		name    string
+		cached  bool // cache account 0 before recording
+		corrupt bool
+		f       func(*Manager, walletdb.ReadWriteTx) error
+	}{
+		{"load account", false, false, load},
+		{"load account, bad key", false, true, load},
+		{"coin type upgrade", true, false, upgrade},
+		{"coin type upgrade, bad key", true, true, upgrade},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			db, teardown := tempDB(t)
+			defer teardown()
+
+			params := chaincfg.TestNet3Params()
+			err := Initialize(ctx, db, params, seed, pubPassphrase, privPassphrase)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, _, err := Open(ctx, db, params, pubPassphrase)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var key *recordingCryptoKey
+			err = walletdb.Update(ctx, db, func(dbtx walletdb.ReadWriteTx) error {
+				err := m.Unlock(dbtx.ReadBucket(waddrmgrBucketKey), privPassphrase)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if test.cached {
+					if err := load(m, dbtx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				key = &recordingCryptoKey{
+					EncryptorDecryptor: m.cryptoKeyPriv,
+					corrupt:            test.corrupt,
+				}
+				m.cryptoKeyPriv = key
+				return test.f(m, dbtx)
+			})
+			if test.corrupt {
+				if !errors.Is(err, errors.IO) {
+					t.Fatalf("got error %v, want errors.IO", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+
+			if len(key.decrypted) != 1 {
+				t.Fatalf("decrypted %d private keys, want 1", len(key.decrypted))
+			}
+			if b := key.decrypted[0]; !bytes.Equal(b, make([]byte, len(b))) {
+				t.Error("decrypted account key was not zeroed")
+			}
+			if !test.corrupt {
+				if got := m.acctInfo[0].acctKeyPriv.String(); got != key.plaintext[0] {
+					t.Error("parsed account key differs from the decrypted one")
+				}
+			}
+		})
+	}
+}
+
 func TestMain(m *testing.M) {
 	testDir, err := os.MkdirTemp("", "udb-")
 	if err != nil {
