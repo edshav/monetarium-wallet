@@ -15,6 +15,7 @@ import (
 	"github.com/monetarium/monetarium-node/chaincfg/chainhash"
 	"github.com/monetarium/monetarium-node/cointype"
 	"github.com/monetarium/monetarium-node/gcs/blockcf2"
+	"github.com/monetarium/monetarium-node/hdkeychain"
 	"github.com/monetarium/monetarium-node/txscript"
 	"github.com/monetarium/monetarium-node/txscript/stdaddr"
 	"github.com/monetarium/monetarium-node/wire"
@@ -117,6 +118,19 @@ func multisigCoins(ctx context.Context, w *Wallet, ct cointype.CoinType) error {
 		0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b, 0x16, 0xf8, 0x17, 0x98}
 	ska := cointype.NewSKAAmount(new(big.Int).Mul(big.NewInt(100), big.NewInt(1e18)))
 	_, _, _, err := w.CreateMultisigTx(ctx, 0, 100e8, ska, [][]byte{pubKey}, 1, 1, ct)
+	return err
+}
+
+func treasuryCoins(ctx context.Context, w *Wallet, _ cointype.CoinType) error {
+	_, err := w.SendOutputsToTreasury(ctx, []*wire.TxOut{{
+		Value:    100e8,
+		PkScript: []byte{txscript.OP_TADD},
+	}}, 0, 0, 1)
+	return err
+}
+
+func mixedOutputs(ctx context.Context, w *Wallet, _ cointype.CoinType) error {
+	_, err := w.makeGen(ctx, 0, udb.InternalBranch)(3)
 	return err
 }
 
@@ -224,7 +238,8 @@ func (db *growingCommitDB) BeginReadTx() (walletdb.ReadTx, error) {
 	tx, err := db.DB.BeginReadTx()
 	// The voting account check is the last read transaction opened before the
 	// change address is taken.
-	if err == nil && inCallers(".(*p2PKHChangeSource).Script") {
+	if err == nil && (inCallers(".(*p2PKHChangeSource).Script") ||
+		inCallers(".(*p2PKHTreasuryChangeSource).Script")) {
 		return growingCommitReadTx{tx, db}, nil
 	}
 	return tx, err
@@ -266,7 +281,11 @@ func TestSendDuringGrowingCommit(t *testing.T) {
 	forEachCoin(t, []coinOp{
 		{"send", sendCoins},
 		{"author", authorCoins},
+		{"treasury", treasuryCoins},
 	}, func(t *testing.T, op coinOp, ct cointype.CoinType) {
+		if op.name == "treasury" && ct.IsSKA() {
+			t.Skip("only VAR is sent to the treasury")
+		}
 		ctx := context.Background()
 		w, teardown := addressLockWallet(ctx, t)
 		done := [2]chan error{make(chan error, 1), make(chan error, 1)}
@@ -386,8 +405,14 @@ func TestReturnedAddressRecorded(t *testing.T) {
 		run           func(context.Context, *Wallet) error
 	}{
 		{"external", 1, 0, func(ctx context.Context, w *Wallet) error {
-			_, err := w.NewExternalAddress(ctx, 0)
-			return err
+			addr, err := w.NewExternalAddress(ctx, 0)
+			if err != nil {
+				return err
+			}
+			if name := addr.(KnownAddress).AccountName(); name != "default" {
+				return errors.Errorf("address of account %q, want default", name)
+			}
+			return nil
 		}},
 		{"internal", 0, 1, func(ctx context.Context, w *Wallet) error {
 			_, err := w.NewInternalAddress(ctx, 0)
@@ -398,15 +423,10 @@ func TestReturnedAddressRecorded(t *testing.T) {
 			return err
 		}},
 		{"treasury", 0, 1, func(ctx context.Context, w *Wallet) error {
-			_, err := w.SendOutputsToTreasury(ctx, []*wire.TxOut{{
-				Value:    100e8,
-				PkScript: []byte{txscript.OP_TADD},
-			}}, 0, 0, 1)
-			return err
+			return treasuryCoins(ctx, w, cointype.CoinTypeVAR)
 		}},
 		{"mixed outputs", 0, 3, func(ctx context.Context, w *Wallet) error {
-			_, err := w.makeGen(ctx, 0, udb.InternalBranch)(3)
-			return err
+			return mixedOutputs(ctx, w, cointype.CoinTypeVAR)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -530,37 +550,39 @@ func (n *usedAddressNetwork) UsedAddresses(_ context.Context, addrs []stdaddr.Ad
 	return bits, nil
 }
 
-// TestDiscoveryLockOrder ensures that discovering accounts and their addresses
-// holds addressBuffersMu neither while it opens nor while it commits a write
-// transaction, and that the discovered account is usable.
-func TestDiscoveryLockOrder(t *testing.T) {
-	ctx := context.Background()
+// The external child of an account that another wallet on the same seed used.
+const discoveredAccount, discoveredChild = 2, 4
+
+// discoveryWallet returns an unlocked wallet with only the default account
+// recorded, a network reporting that discoveredChild is used, and the
+// external branch key of discoveredAccount.
+func discoveryWallet(ctx context.Context, t *testing.T) (*Wallet, *usedAddressNetwork, *hdkeychain.ExtendedKey) {
+	t.Helper()
 	cfg := basicWalletConfig
 	cfg.DisableCoinTypeUpgrades = true
 	cfg.AccountGapLimit = 10
 	w, teardown := testWallet(ctx, t, &cfg, nil)
-	defer teardown()
+	t.Cleanup(teardown)
 	if err := w.Unlock(ctx, testPrivPass, nil); err != nil {
 		t.Fatal(err)
 	}
 
-	// Another wallet on the same seed used external child 4 of account 2.
-	const account, child = 2, 4
 	network := &usedAddressNetwork{used: make(map[string]bool)}
+	var extKey *hdkeychain.ExtendedKey
 	err := walletdb.View(ctx, w.db, func(dbtx walletdb.ReadTx) error {
 		coinTypeKey, err := w.manager.CoinTypePrivKey(dbtx)
 		if err != nil {
 			return err
 		}
-		acctKey, err := coinTypeKey.Child(1<<31 + account)
+		acctKey, err := coinTypeKey.Child(hdkeychain.HardenedKeyStart + discoveredAccount)
 		if err != nil {
 			return err
 		}
-		extKey, _, err := deriveBranches(acctKey.Neuter())
+		extKey, _, err = deriveBranches(acctKey.Neuter())
 		if err != nil {
 			return err
 		}
-		addr, err := deriveChildAddress(extKey, child, w.chainParams)
+		addr, err := deriveChildAddress(extKey, discoveredChild, w.chainParams)
 		if err != nil {
 			return err
 		}
@@ -570,22 +592,364 @@ func TestDiscoveryLockOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return w, network, extKey
+}
 
-	w.db = &lockOrderDB{DB: w.db, t: t, w: w}
-	err = w.DiscoverActiveAddresses(ctx, network, &w.chainParams.GenesisHash, true, w.GapLimit())
+// TestDiscoveryLockOrder ensures that discovering accounts and their addresses
+// holds addressBuffersMu neither while it opens nor while it commits a write
+// transaction, that no account is recorded without its address buffers, and
+// that the discovered account is usable.
+func TestDiscoveryLockOrder(t *testing.T) {
+	ctx := context.Background()
+	w, network, extKey := discoveryWallet(ctx, t)
+	w.db = &lockOrderDB{DB: w.db, t: t, w: w, committed: func() {
+		var last uint32
+		err := walletdb.View(ctx, w.db, func(dbtx walletdb.ReadTx) (err error) {
+			last, err = w.manager.LastAccount(dbtx.ReadBucket(waddrmgrNamespaceKey))
+			return err
+		})
+		if err != nil {
+			t.Error(err)
+		}
+		if !w.addressBuffersMu.TryLock() {
+			return // reported before the commit
+		}
+		defer w.addressBuffersMu.Unlock()
+		for acct := range last + 1 {
+			if w.addressBuffers[acct] == nil {
+				t.Errorf("account %d is recorded without address buffers", acct)
+			}
+		}
+	}}
+	err := w.DiscoverActiveAddresses(ctx, network, &w.chainParams.GenesisHash, true, w.GapLimit())
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, acct := range []uint32{1, account} {
+	for _, acct := range []uint32{1, discoveredAccount} {
 		if _, _, err := w.BIP0044BranchNextIndexes(ctx, acct); err != nil {
 			t.Errorf("account %d was not discovered: %v", acct, err)
 		}
 	}
-	addr, err := w.NewExternalAddress(ctx, account)
+	addr, err := w.NewExternalAddress(ctx, discoveredAccount)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, got := addr.(BIP0044Address).Path(); got != child+1 {
-		t.Errorf("next external child %d, want %d", got, child+1)
+	want, err := deriveChildAddress(extKey, discoveredChild+1, w.chainParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if addr.String() != want.String() {
+		t.Errorf("next external address %v, want %v", addr, want)
+	}
+}
+
+// TestAddressBuffersConcurrentReads ensures, under the race detector, that
+// taking addresses and discovering accounts change the address buffers with
+// addressBuffersMu held.
+func TestAddressBuffersConcurrentReads(t *testing.T) {
+	ctx := context.Background()
+	w, network, _ := discoveryWallet(ctx, t)
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			for acct := range uint32(discoveredAccount + 1) {
+				// Fails until the account is discovered.
+				_, _, _ = w.BIP0044BranchNextIndexes(ctx, acct)
+			}
+		}
+	}()
+	err := w.DiscoverActiveAddresses(ctx, network, &w.chainParams.GenesisHash, true, w.GapLimit())
+	if err != nil {
+		t.Error(err)
+	}
+	if err := mixedOutputs(ctx, w, cointype.CoinTypeVAR); err != nil {
+		t.Error(err)
+	}
+	close(stop)
+	<-stopped
+}
+
+// TestOwnOutputsCredited ensures that an operation records the addresses it
+// takes, so that the wallet credits the outputs paying to them.  They are
+// addresses which the database does not hold beforehand.
+func TestOwnOutputsCredited(t *testing.T) {
+	forEachCoin(t, []coinOp{
+		{"send", func(ctx context.Context, w *Wallet, ct cointype.CoinType) error {
+			// The change goes to an imported account.
+			seed := make([]byte, hdkeychain.RecommendedSeedLen)
+			key, err := hdkeychain.NewMaster(seed, w.chainParams)
+			if err != nil {
+				return err
+			}
+			if err := w.ImportXpubAccount(ctx, "xpub", key.Neuter()); err != nil {
+				return err
+			}
+			change, err := w.AccountNumber(ctx, "xpub")
+			if err != nil {
+				return err
+			}
+			addr, err := w.NewExternalAddress(ctx, 0)
+			if err != nil {
+				return err
+			}
+			_, err = w.SendOutputs(ctx, []*wire.TxOut{coinOutput(addr, ct, 100)}, 0, change, 1, -1)
+			return err
+		}},
+		{"consolidate", func(ctx context.Context, w *Wallet, ct cointype.CoinType) error {
+			for range 2 * w.gapLimit {
+				if _, err := w.NewInternalAddress(ctx, 0, WithGapPolicyIgnore()); err != nil {
+					return err
+				}
+			}
+			return consolidateCoins(ctx, w, ct)
+		}},
+	}, func(t *testing.T, op coinOp, ct cointype.CoinType) {
+		ctx := context.Background()
+		w, teardown := addressLockWallet(ctx, t)
+		defer teardown()
+		if err := op.run(ctx, w, ct); err != nil {
+			t.Fatal(err)
+		}
+		txs := unminedSet(ctx, t, w)
+		if len(txs) != 1 {
+			t.Fatalf("%d unmined transactions, want 1", len(txs))
+		}
+		err := walletdb.View(ctx, w.db, func(dbtx walletdb.ReadTx) error {
+			credits, err := w.txStore.UnspentOutputs(dbtx, ct)
+			if err != nil {
+				return err
+			}
+			for hash, tx := range txs {
+				var credited int
+				for _, c := range credits {
+					if c.Hash == hash {
+						credited++
+					}
+				}
+				if credited != len(tx.TxOut) {
+					t.Errorf("%d of %d outputs credited", credited, len(tx.TxOut))
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// TestPurchaseVotingAccountRecorded is TestPurchaseAddressesRecorded for a
+// voting account other than the default account.
+func TestPurchaseVotingAccountRecorded(t *testing.T) {
+	ctx := context.Background()
+	p := newPurchaseFixture(ctx, t)
+	p.pastSVH(ctx, t)
+	p.fund(ctx, t, true, 1e8)
+	voting := lockedVotingAccount(ctx, t, p.w)
+	_, err := p.w.PurchaseTickets(ctx, mockNetwork{}, &PurchaseTicketsRequest{
+		Count: 1, MinConf: 1, VotingAccount: voting,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = walletdb.View(ctx, p.w.db, func(dbtx walletdb.ReadTx) error {
+		props, err := p.w.manager.AccountProperties(dbtx.ReadBucket(waddrmgrNamespaceKey), voting)
+		if err != nil {
+			return err
+		}
+		ext, internal := props.LastReturnedExternalIndex, props.LastReturnedInternalIndex
+		if ext != 0 || internal != 0 {
+			t.Errorf("last returned children %d and %d, want 0 and 0", ext, internal)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// failPutDB fails the writes of returned child indexes for which fail returns
+// true.
+type failPutDB struct {
+	walletdb.DB
+	fail func() bool
+}
+
+type failPutTx struct {
+	walletdb.ReadWriteTx
+	fail func() bool
+}
+
+type failPutBucket struct {
+	walletdb.ReadWriteBucket
+	fail func() bool
+}
+
+func (db failPutDB) BeginReadWriteTx() (walletdb.ReadWriteTx, error) {
+	tx, err := db.DB.BeginReadWriteTx()
+	if err != nil {
+		return nil, err
+	}
+	return failPutTx{tx, db.fail}, nil
+}
+
+func (tx failPutTx) ReadWriteBucket(key []byte) walletdb.ReadWriteBucket {
+	b := tx.ReadWriteTx.ReadWriteBucket(key)
+	if inCallers(".accountBranchChildUpdates.UpdateDB") {
+		return failPutBucket{b, tx.fail}
+	}
+	return b
+}
+
+func (b failPutBucket) NestedReadWriteBucket(key []byte) walletdb.ReadWriteBucket {
+	return failPutBucket{b.ReadWriteBucket.NestedReadWriteBucket(key), b.fail}
+}
+
+func (b failPutBucket) Put(key, value []byte) error {
+	if b.fail() {
+		return errAddressWrite
+	}
+	return b.ReadWriteBucket.Put(key, value)
+}
+
+// TestAddressWriteError ensures that an operation whose returned address cannot
+// be recorded fails, and records no transaction.
+func TestAddressWriteError(t *testing.T) {
+	markFails := func() bool { return inCallers(".(*Manager).MarkReturnedChildIndex") }
+	forEachCoin(t, []coinOp{
+		{"send", sendCoins},
+		{"author", authorCoins},
+		{"consolidate", consolidateCoins},
+		{"multisig", multisigCoins},
+	}, func(t *testing.T, op coinOp, ct cointype.CoinType) {
+		ctx := context.Background()
+		w, teardown := addressLockWallet(ctx, t)
+		defer teardown()
+		w.db = failPutDB{w.db, markFails}
+		if err := op.run(ctx, w, ct); !errors.Is(err, errAddressWrite) {
+			t.Errorf("%s: %v, want %v", op.name, err, errAddressWrite)
+		}
+		if n := len(unminedSet(ctx, t, w)); n != 0 {
+			t.Errorf("%d transactions recorded", n)
+		}
+	})
+
+	t.Run("mixed outputs", func(t *testing.T) {
+		ctx := context.Background()
+		w, teardown := addressLockWallet(ctx, t)
+		defer teardown()
+		w.db = failPutDB{w.db, markFails}
+		if err := mixedOutputs(ctx, w, cointype.CoinTypeVAR); !errors.Is(err, errAddressWrite) {
+			t.Errorf("mixed outputs: %v, want %v", err, errAddressWrite)
+		}
+	})
+
+	t.Run("address row", func(t *testing.T) {
+		ctx := context.Background()
+		w, teardown := addressLockWallet(ctx, t)
+		defer teardown()
+		w.db = failPutDB{w.db, func() bool { return inCallers(".(*Manager).SyncAccountToAddrIndex") }}
+		// The database holds the rows of the first addresses already.
+		var err error
+		for i := uint32(0); i < 3*w.gapLimit && err == nil; i++ {
+			_, err = w.NewInternalAddress(ctx, 0, WithGapPolicyIgnore())
+		}
+		if !errors.Is(err, errAddressWrite) {
+			t.Errorf("NewInternalAddress: %v, want %v", err, errAddressWrite)
+		}
+	})
+
+	t.Run("signing address", func(t *testing.T) {
+		ctx := context.Background()
+		p := newPurchaseFixture(ctx, t)
+		p.pastSVH(ctx, t)
+		p.fund(ctx, t, true, 1e8)
+		p.w.db = failPutDB{p.w.db, func() bool { return inCallers(".(*Wallet).signingAddressAtIdx") }}
+		_, err := p.w.PurchaseTickets(ctx, mockNetwork{}, &PurchaseTicketsRequest{Count: 1, MinConf: 1})
+		if !errors.Is(err, errAddressWrite) {
+			t.Errorf("PurchaseTickets: %v, want %v", err, errAddressWrite)
+		}
+	})
+}
+
+// TestMixedOutputsOneTransaction ensures that the addresses of all mixed
+// outputs are recorded in a single transaction.
+func TestMixedOutputsOneTransaction(t *testing.T) {
+	ctx := context.Background()
+	w, teardown := addressLockWallet(ctx, t)
+	defer teardown()
+	var commits int
+	w.db = &lockOrderDB{DB: w.db, t: t, w: w, committed: func() { commits++ }}
+	if err := mixedOutputs(ctx, w, cointype.CoinTypeVAR); err != nil {
+		t.Fatal(err)
+	}
+	if commits != 1 {
+		t.Errorf("%d transactions committed, want 1", commits)
+	}
+}
+
+// authoredDB calls authored when the read transaction which a mixed split is
+// authored in ends, if the split took a change address in it.
+type authoredDB struct {
+	walletdb.DB
+	changeTaken bool
+	authored    func()
+}
+
+type authoredReadTx struct {
+	walletdb.ReadTx
+	db *authoredDB
+}
+
+func (db *authoredDB) BeginReadTx() (walletdb.ReadTx, error) {
+	tx, err := db.DB.BeginReadTx()
+	if err != nil || !inCallers(".(*Wallet).mixedSplit") {
+		return tx, err
+	}
+	if inCallers(".(*p2PKHChangeSource).Script") {
+		db.changeTaken = true
+		return tx, nil
+	}
+	return authoredReadTx{tx, db}, nil
+}
+
+func (tx authoredReadTx) Rollback() error {
+	err := tx.ReadTx.Rollback()
+	if tx.db.changeTaken {
+		tx.db.authored()
+	}
+	return err
+}
+
+// TestCancelledMixedSplitRecordsNoAddress ensures that a ticket purchase whose
+// split is not mixed records no change address, which would mean that the
+// address was written inside of the read transaction the split is authored in.
+func TestCancelledMixedSplitRecordsNoAddress(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p := newPurchaseFixture(ctx, t)
+	p.pastSVH(ctx, t)
+	p.fund(ctx, t, true, 1e8)
+	db := &authoredDB{DB: p.w.db, authored: cancel}
+	p.w.db = db
+	extBefore, intBefore := returnedChildren(context.Background(), t, p.w)
+	_, err := p.w.PurchaseTickets(ctx, mockNetwork{}, &PurchaseTicketsRequest{
+		Count: 1, MinConf: 1, Mixing: true, MixedAccountBranch: udb.InternalBranch,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("PurchaseTickets: %v, want %v", err, context.Canceled)
+	}
+	if !db.changeTaken {
+		t.Error("the split took no change address")
+	}
+	ext, internal := returnedChildren(context.Background(), t, p.w)
+	if ext != extBefore || internal != intBefore {
+		t.Errorf("last returned children %d and %d, want %d and %d", ext, internal, extBefore, intBefore)
 	}
 }
