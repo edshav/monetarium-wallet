@@ -211,7 +211,7 @@ func manyAccountsWallet(ctx context.Context, t *testing.T) (*Wallet, *discoveryN
 	t.Helper()
 	w, used, _ := discoveryWallet(ctx, t)
 	accounts := []uint32{0}
-	for i := range runtime.NumCPU() + 1 {
+	for i := range runtime.NumCPU()/2 + 2 { // two batches each
 		accounts = append(accounts, importXpub(ctx, t, w, byte(i)))
 	}
 	n := runningWallet(ctx, t, w, used)

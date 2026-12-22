@@ -1513,8 +1513,7 @@ func (w *Wallet) RangeCFiltersV2(ctx context.Context, startBlock, endBlock *Bloc
 // block.  There is no reason to watch addresses if there is a known possibility
 // of not having all relevant transactions.
 //
-// No error is returned when ctx is done before everything is loaded, but the
-// addresses are not counted as watched then.
+// An error may not be returned when ctx is done before everything is loaded.
 func (w *Wallet) watchHDAddrs(ctx context.Context, firstWatch bool, n NetworkBackend) (count uint64, err error) {
 	if !firstWatch {
 		rp, err := w.RescanPoint(ctx)
