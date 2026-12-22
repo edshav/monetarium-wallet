@@ -965,6 +965,14 @@ func (w *Wallet) DiscoverActiveAddresses(ctx context.Context, n NetworkBackend, 
 		}
 	}
 
+	// Watch the addresses the discovery moved the accounts to.  This loads
+	// nothing while there are blocks to rescan, as during a sync, which loads
+	// all filters after its discovery.
+	_, err = w.watchHDAddrs(ctx, false, n)
+	if err != nil {
+		return errors.E(op, err)
+	}
+
 	// If the wallet does not know the current coin type (e.g. it is a watching
 	// only wallet created from an account master pubkey) or when the wallet
 	// uses the SLIP0044 coin type, there is nothing more to do.
