@@ -4549,6 +4549,12 @@ func (s creditSlice) Swap(i, j int) {
 // If we know nothing about a transaction an empty array will be returned.
 func (w *Wallet) ListUnspent(ctx context.Context, minconf, maxconf int32, addresses map[string]struct{}, accountName string, coinTypeFilter *cointype.CoinType) ([]*types.ListUnspentResult, error) {
 	const op errors.Op = "wallet.ListUnspent"
+
+	// Lock before the read transaction: a database commit made with this
+	// mutex held may wait for every open read transaction to end.
+	defer w.lockedOutpointMu.Unlock()
+	w.lockedOutpointMu.Lock()
+
 	var results []*types.ListUnspentResult
 	err := walletdb.View(ctx, w.db, func(dbtx walletdb.ReadTx) error {
 		addrmgrNs := dbtx.ReadBucket(waddrmgrNamespaceKey)
@@ -4641,7 +4647,7 @@ func (w *Wallet) ListUnspent(ctx context.Context, minconf, maxconf int32, addres
 			}
 
 			// Exclude locked outputs from the result set.
-			if w.LockedOutpoint(&output.OutPoint.Hash, output.OutPoint.Index) {
+			if _, locked := w.lockedOutpoints[outpoint{output.OutPoint.Hash, output.OutPoint.Index}]; locked {
 				continue
 			}
 
