@@ -232,6 +232,7 @@ func (w *Wallet) newUnsignedTransactionWithCoinType(ctx context.Context,
 
 		if changeSource == nil {
 			changeSource = &p2PKHChangeSource{
+				readTx:  dbtx,
 				updates: &changeSourceUpdates,
 				account: account,
 				wallet:  w,
@@ -653,6 +654,7 @@ func (w *Wallet) authorTx(ctx context.Context, op errors.Op, a *authorTx) error 
 		var changeSource txauthor.ChangeSource
 		if a.isTreasury {
 			changeSource = &p2PKHTreasuryChangeSource{
+				readTx:  dbtx,
 				updates: &changeSourceUpdates,
 				account: a.changeAccount,
 				wallet:  w,
@@ -660,6 +662,7 @@ func (w *Wallet) authorTx(ctx context.Context, op errors.Op, a *authorTx) error 
 			}
 		} else {
 			changeSource = &p2PKHChangeSource{
+				readTx:    dbtx,
 				updates:   &changeSourceUpdates,
 				account:   a.changeAccount,
 				wallet:    w,
@@ -1288,7 +1291,7 @@ func (w *Wallet) compressWalletInternal(ctx context.Context, op errors.Op, dbtx 
 	// Check if output address is default, and generate a new address if needed
 	if changeAddr == nil {
 		const accountName = "" // not used, so can be faked.
-		changeAddr, err = w.newChangeAddress(ctx, op, nil, dbtx,
+		changeAddr, err = w.newChangeAddress(ctx, op, nil, nil, dbtx,
 			accountName, account, gapPolicyIgnore)
 		if err != nil {
 			return nil, nil, lockedOps, errors.E(op, err)
@@ -1549,6 +1552,7 @@ func (w *Wallet) mixedSplit(ctx context.Context, req *PurchaseTicketsRequest, ne
 		inputSource := w.txStore.MakeInputSourceWithCoinType(dbtx, req.SourceAccount,
 			req.MinConf, tipHeight, ignoreInput, ticketCoinType)
 		changeSource := &p2PKHChangeSource{
+			readTx:    dbtx,
 			updates:   &changeSourceUpdates,
 			account:   req.ChangeAccount,
 			wallet:    w,
