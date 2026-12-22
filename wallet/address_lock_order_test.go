@@ -15,6 +15,7 @@ import (
 	"github.com/monetarium/monetarium-node/chaincfg/chainhash"
 	"github.com/monetarium/monetarium-node/cointype"
 	"github.com/monetarium/monetarium-node/gcs/blockcf2"
+	"github.com/monetarium/monetarium-node/txscript"
 	"github.com/monetarium/monetarium-node/txscript/stdaddr"
 	"github.com/monetarium/monetarium-node/wire"
 	"github.com/monetarium/monetarium-wallet/errors"
@@ -394,6 +395,13 @@ func TestReturnedAddressRecorded(t *testing.T) {
 		}},
 		{"change", 0, 1, func(ctx context.Context, w *Wallet) error {
 			_, err := w.NewChangeAddress(ctx, 0)
+			return err
+		}},
+		{"treasury", 0, 1, func(ctx context.Context, w *Wallet) error {
+			_, err := w.SendOutputsToTreasury(ctx, []*wire.TxOut{{
+				Value:    100e8,
+				PkScript: []byte{txscript.OP_TADD},
+			}}, 0, 0, 1)
 			return err
 		}},
 		{"mixed outputs", 0, 3, func(ctx context.Context, w *Wallet) error {
