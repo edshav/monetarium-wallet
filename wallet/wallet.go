@@ -1512,6 +1512,9 @@ func (w *Wallet) RangeCFiltersV2(ctx context.Context, startBlock, endBlock *Bloc
 // addresses if the wallet's transactions are not synced with the best known
 // block.  There is no reason to watch addresses if there is a known possibility
 // of not having all relevant transactions.
+//
+// No error is returned when ctx is done before everything is loaded, but the
+// addresses are not counted as watched then.
 func (w *Wallet) watchHDAddrs(ctx context.Context, firstWatch bool, n NetworkBackend) (count uint64, err error) {
 	if !firstWatch {
 		rp, err := w.RescanPoint(ctx)
@@ -1632,8 +1635,8 @@ func (w *Wallet) watchHDAddrs(ctx context.Context, firstWatch bool, n NetworkBac
 			count += uint64(len(addrs))
 			err := n.LoadTxFilter(ctx, false, addrs, nil)
 			if err != nil {
+				cancel() // first, or a blocked send below never ends
 				watchError <- err
-				cancel()
 				return
 			}
 		}
@@ -1680,6 +1683,11 @@ func (w *Wallet) watchHDAddrs(ctx context.Context, firstWatch bool, n NetworkBac
 	err = <-watchError
 	if err != nil {
 		return 0, err
+	}
+	if ctx.Err() != nil {
+		// The load may be incomplete.  Leave the addresses for the next
+		// call to load.
+		return count, nil
 	}
 
 	w.addressBuffersMu.Lock()

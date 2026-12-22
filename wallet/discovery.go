@@ -969,6 +969,9 @@ func (w *Wallet) DiscoverActiveAddresses(ctx context.Context, n NetworkBackend, 
 	// nothing while there are blocks to rescan, as during a sync, which loads
 	// all filters after its discovery.
 	_, err = w.watchHDAddrs(ctx, false, n)
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
 		return errors.E(op, err)
 	}

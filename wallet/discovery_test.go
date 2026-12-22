@@ -6,7 +6,10 @@ package wallet
 
 import (
 	"context"
+	"fmt"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/monetarium/monetarium-node/hdkeychain"
 	"github.com/monetarium/monetarium-node/txscript/stdaddr"
@@ -107,14 +110,19 @@ func TestDiscoveryCursorPos(t *testing.T) {
 }
 
 // discoveryNetwork keeps the addresses loaded into its transaction filter, or
-// fails to load any while err is set.
+// fails to load any while err is set.  Like the SPV syncer it ignores the
+// context, which cancel ends at the first load when set.
 type discoveryNetwork struct {
 	*usedAddressNetwork
 	watched map[string]bool
 	err     error
+	cancel  context.CancelFunc
 }
 
 func (n *discoveryNetwork) LoadTxFilter(_ context.Context, reload bool, addrs []stdaddr.Address, _ []wire.OutPoint) error {
+	if n.cancel != nil {
+		n.cancel()
+	}
 	if n.err != nil {
 		return n.err
 	}
@@ -176,29 +184,57 @@ func (n *discoveryNetwork) checkNextWatched(ctx context.Context, t *testing.T, w
 	}
 }
 
+// importXpub imports an account with a key derived from id.
+func importXpub(ctx context.Context, t *testing.T, w *Wallet, id byte) uint32 {
+	t.Helper()
+	seed := make([]byte, hdkeychain.RecommendedSeedLen)
+	seed[0] = id
+	key, err := hdkeychain.NewMaster(seed, w.chainParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := fmt.Sprintf("xpub-%d", id)
+	if err := w.ImportXpubAccount(ctx, name, key.Neuter()); err != nil {
+		t.Fatal(err)
+	}
+	account, err := w.AccountNumber(ctx, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return account
+}
+
+// manyAccountsWallet returns a running wallet with accounts which a discovery
+// moves past their watched range.  Their addresses do not all fit in the queue
+// of watchHDAddrs, which holds a batch per CPU.
+func manyAccountsWallet(ctx context.Context, t *testing.T) (*Wallet, *discoveryNetwork, []uint32) {
+	t.Helper()
+	w, used, _ := discoveryWallet(ctx, t)
+	accounts := []uint32{0}
+	for i := range runtime.NumCPU() + 1 {
+		accounts = append(accounts, importXpub(ctx, t, w, byte(i)))
+	}
+	n := runningWallet(ctx, t, w, used)
+	for _, acct := range accounts {
+		n.useChildren(t, w, acct, 10, 30)
+	}
+	return w, n, accounts
+}
+
 // TestDiscoveryWatchesAddresses ensures that a discovery on a running wallet
 // loads the filter with the addresses it moves the wallet to: past the watched
 // range of a known account, derived or imported, and in the accounts it finds.
 func TestDiscoveryWatchesAddresses(t *testing.T) {
 	ctx := context.Background()
 	w, used, _ := discoveryWallet(ctx, t)
-	key, err := hdkeychain.NewMaster(make([]byte, hdkeychain.RecommendedSeedLen), w.chainParams)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := w.ImportXpubAccount(ctx, "xpub", key.Neuter()); err != nil {
-		t.Fatal(err)
-	}
-	imported, err := w.AccountNumber(ctx, "xpub")
-	if err != nil {
-		t.Fatal(err)
-	}
+	imported := importXpub(ctx, t, w, 0)
 	n := runningWallet(ctx, t, w, used)
 	// Child 30 is past the watched range, which ends at the gap limit of 20.
+	// The search finds it only with usage in the first 20 children too.
 	n.useChildren(t, w, 0, 10, 30)
 	n.useChildren(t, w, imported, 10, 30)
 
-	err = w.DiscoverActiveAddresses(ctx, n, &w.chainParams.GenesisHash, true, w.GapLimit())
+	err := w.DiscoverActiveAddresses(ctx, n, &w.chainParams.GenesisHash, true, w.GapLimit())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,15 +268,19 @@ func TestDiscoveryWatchesUpgradedAccount(t *testing.T) {
 }
 
 // TestDiscoveryFilterError ensures that a discovery returns the error of a
-// failed filter load, and that repeating it loads the addresses.
+// failed filter load, without waiting for its context to end, and that
+// repeating it loads the addresses.
 func TestDiscoveryFilterError(t *testing.T) {
 	ctx := context.Background()
-	w, used, _ := discoveryWallet(ctx, t)
-	n := runningWallet(ctx, t, w, used)
-	n.useChildren(t, w, 0, 10, 30)
+	w, n, accounts := manyAccountsWallet(ctx, t)
 
 	n.err = errors.New("filter load")
-	err := w.DiscoverActiveAddresses(ctx, n, &w.chainParams.GenesisHash, false, w.GapLimit())
+	timeout, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	err := w.DiscoverActiveAddresses(timeout, n, &w.chainParams.GenesisHash, false, w.GapLimit())
+	if timeout.Err() != nil {
+		t.Fatal("discovery with a failing filter load returned only when its context ended")
+	}
 	if !errors.Is(err, n.err) {
 		t.Fatalf("discovery with a failing filter load: %v, want %v", err, n.err)
 	}
@@ -249,7 +289,30 @@ func TestDiscoveryFilterError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n.checkNextWatched(ctx, t, w, 0)
+	for _, acct := range accounts {
+		n.checkNextWatched(ctx, t, w, acct)
+	}
+}
+
+// TestDiscoveryCanceledLoad ensures that a discovery whose context ends during
+// the filter load returns an error, and does not count the addresses as
+// watched: the next block loads them.
+func TestDiscoveryCanceledLoad(t *testing.T) {
+	ctx := context.Background()
+	w, n, accounts := manyAccountsWallet(ctx, t)
+
+	canceled, cancel := context.WithCancel(ctx)
+	defer cancel()
+	n.cancel = cancel
+	err := w.DiscoverActiveAddresses(canceled, n, &w.chainParams.GenesisHash, false, w.GapLimit())
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("discovery canceled during the filter load: %v, want %v", err, context.Canceled)
+	}
+	n.cancel = nil
+	attachBlock(ctx, t, w)
+	for _, acct := range accounts {
+		n.checkNextWatched(ctx, t, w, acct)
+	}
 }
 
 // TestDiscoveryDuringSync ensures that a discovery loads no filter while the
