@@ -5,7 +5,9 @@
 package wallet
 
 import (
+	"bytes"
 	"context"
+	"maps"
 	"runtime"
 	"slices"
 	"strings"
@@ -13,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/monetarium/monetarium-node/blockchain/stake"
 	"github.com/monetarium/monetarium-node/chaincfg/chainhash"
+	mondtypes "github.com/monetarium/monetarium-node/rpc/jsonrpc/types"
 	"github.com/monetarium/monetarium-node/txscript/stdaddr"
 	"github.com/monetarium/monetarium-node/wire"
 	"github.com/monetarium/monetarium-wallet/errors"
@@ -296,4 +300,115 @@ func TestForUnspentUnexpiredTicketsErrors(t *testing.T) {
 	}
 	check("failed scan", 0, 2, errors.NotExist)
 	check("failed scan, cancelled", 1, 1, errors.NotExist)
+}
+
+// votingNetwork reports no agendas and records the votes it is given.
+type votingNetwork struct{ publishNetwork }
+
+func (votingNetwork) Deployments(context.Context) (map[string]mondtypes.AgendaInfo, error) {
+	return nil, nil
+}
+
+// TestVoteTreasuryPolicies ensures that each vote carries the treasury votes
+// set for its own ticket, and that voting does not deadlock with a policy
+// change whose commit grows the database.  A change which commits after voting
+// started does not alter the votes.
+func TestVoteTreasuryPolicies(t *testing.T) {
+	const (
+		voteHeight = 200
+		inWindow   = 242 // the window of this expiry is 96 to 240
+		notYet     = 482 // 336 to 480
+		yes, no    = stake.TreasuryVoteYes, stake.TreasuryVoteNo
+	)
+	for _, policyChange := range []string{"", "tspend", "treasury key"} {
+		name := "no policy change"
+		if policyChange != "" {
+			name = policyChange + " policy change"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			f, teardown := ticketFixture(ctx, t, true, 0)
+			w := f.w
+			var votes []*wire.MsgTx
+			w.SetNetworkBackend(votingNetwork{publishNetwork{publish: func(tx *wire.MsgTx) {
+				votes = append(votes, tx)
+			}}})
+
+			tickets := []*wire.MsgTx{walletTicket(ctx, t, f), walletTicket(ctx, t, f)}
+			f.mine(ctx, t, tickets...)
+			hashes := []chainhash.Hash{tickets[0].TxHash(), tickets[1].TxHash()}
+
+			addTSpend := func(expiry uint32, key byte) chainhash.Hash {
+				t.Helper()
+				tx := wire.NewMsgTx()
+				tx.Version = wire.TxVersionTreasury
+				tx.Expiry = expiry
+				tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{Index: wire.MaxPrevOutIndex}, 0,
+					bytes.Repeat([]byte{key}, 100)))
+				tx.AddTxOut(wire.NewTxOut(int64(key), nil)) // makes the hash distinct
+				if err := w.AddTSpend(*tx); err != nil {
+					t.Fatal(err)
+				}
+				return tx.TxHash()
+			}
+			pikey := func(key byte) []byte { return bytes.Repeat([]byte{key}, 33) }
+			byHash := addTSpend(inWindow, 1)
+			byKey := addTSpend(inWindow, 2)
+			addTSpend(inWindow, 3) // no policy
+			later := addTSpend(notYet, 4)
+			setTSpend := func(tspend *chainhash.Hash, policy stake.TreasuryVoteT, ticket *chainhash.Hash) {
+				t.Helper()
+				if err := w.SetTSpendPolicy(ctx, tspend, policy, ticket); err != nil {
+					t.Fatal(err)
+				}
+			}
+			setTSpend(&byHash, yes, nil)
+			setTSpend(&byHash, no, &hashes[1])
+			setTSpend(&later, yes, nil)
+			if err := w.SetTreasuryKeyPolicy(ctx, pikey(2), no, nil); err != nil {
+				t.Fatal(err)
+			}
+			want := map[chainhash.Hash]map[chainhash.Hash]stake.TreasuryVoteT{
+				hashes[0]: {byHash: yes, byKey: no},
+				hashes[1]: {byHash: no, byKey: no},
+			}
+
+			// The last winning ticket is not the wallet's.
+			winners := []*chainhash.Hash{&hashes[0], &hashes[1], {1}}
+			vote := func() error {
+				return w.VoteOnOwnedTickets(ctx, winners, &chainhash.Hash{2}, voteHeight)
+			}
+			switch policyChange {
+			case "":
+				if err := vote(); err != nil {
+					t.Error(err)
+				}
+				teardown()
+			case "tspend":
+				runDuringRemap(t, w, teardown, "VoteOnOwnedTickets", vote, func() error {
+					return w.SetTSpendPolicy(ctx, &byHash, no, nil)
+				})
+			case "treasury key":
+				runDuringRemap(t, w, teardown, "VoteOnOwnedTickets", vote, func() error {
+					return w.SetTreasuryKeyPolicy(ctx, pikey(2), yes, nil)
+				})
+			}
+
+			got := make(map[chainhash.Hash]map[chainhash.Hash]stake.TreasuryVoteT)
+			for _, tx := range votes {
+				ticket := tx.TxIn[1].PreviousOutPoint.Hash
+				tspends, err := stake.CheckSSGenVotes(tx)
+				if err != nil {
+					t.Fatalf("vote of ticket %v: %v", ticket, err)
+				}
+				got[ticket] = make(map[chainhash.Hash]stake.TreasuryVoteT)
+				for _, v := range tspends {
+					got[ticket][v.Hash] = v.Vote
+				}
+			}
+			if !maps.EqualFunc(got, want, maps.Equal) {
+				t.Errorf("treasury votes %v, want %v", got, want)
+			}
+		})
+	}
 }

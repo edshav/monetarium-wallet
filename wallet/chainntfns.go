@@ -862,6 +862,40 @@ func (w *Wallet) VoteOnOwnedTickets(ctx context.Context, winningTicketHashes []*
 		return errors.E(op, err)
 	}
 
+	// Decide the treasury votes of each winning ticket before opening the
+	// read transaction below.  GetAllTSpends opens its own, and both calls
+	// wait for stakeSettingsLock, which is held over the commit of a policy
+	// change.  A commit which grows the database waits for all open read
+	// transactions, and new ones wait for that commit.
+	tspends := w.GetAllTSpends(ctx)
+	treasuryVotes := make(map[chainhash.Hash][]byte, len(winningTicketHashes))
+	for _, ticketHash := range winningTicketHashes {
+		// Iterate over all tspends and determine if they are
+		// within the voting window.
+		tVotes := make([]byte, 0, 256)
+		tVotes = append(tVotes, 'T', 'V')
+		for _, v := range tspends {
+			if !blockchain.InsideTSpendWindow(int64(blockHeight),
+				v.Expiry, w.chainParams.TreasuryVoteInterval,
+				w.chainParams.TreasuryVoteIntervalMultiplier) {
+				continue
+			}
+
+			// Get policy for tspend, falling back to any
+			// policy for the Pi key.
+			tspendHash := v.TxHash()
+			tspendVote := w.TSpendPolicy(&tspendHash, ticketHash)
+			if tspendVote == stake.TreasuryVoteInvalid {
+				continue
+			}
+
+			// Append tspend hash and vote bits
+			tVotes = append(tVotes, tspendHash[:]...)
+			tVotes = append(tVotes, byte(tspendVote))
+		}
+		treasuryVotes[*ticketHash] = tVotes
+	}
+
 	// TODO The behavior of this is not quite right if tons of blocks
 	// are coming in quickly, because the transaction store will end up
 	// out of sync with the voting channel here. This should probably
@@ -954,9 +988,6 @@ func (w *Wallet) VoteOnOwnedTickets(ctx context.Context, winningTicketHashes []*
 				}
 			}
 
-			// Deal with treasury votes
-			tspends := w.GetAllTSpends(ctx)
-
 			// Note: Non-VAR (SKA) coin type fees are distributed through SSFee
 			// transactions created by the mining code, not through vote outputs.
 			// See mond/internal/mining/mining.go createSSFeeTx() for details.
@@ -972,30 +1003,7 @@ func (w *Wallet) VoteOnOwnedTickets(ctx context.Context, winningTicketHashes []*
 				continue
 			}
 
-			// Iterate over all tpends and determine if they are
-			// within the voting window.
-			tVotes := make([]byte, 0, 256)
-			tVotes = append(tVotes, 'T', 'V')
-			for _, v := range tspends {
-				if !blockchain.InsideTSpendWindow(int64(blockHeight),
-					v.Expiry, w.chainParams.TreasuryVoteInterval,
-					w.chainParams.TreasuryVoteIntervalMultiplier) {
-					continue
-				}
-
-				// Get policy for tspend, falling back to any
-				// policy for the Pi key.
-				tspendHash := v.TxHash()
-				tspendVote := w.TSpendPolicy(&tspendHash, ticketHash)
-				if tspendVote == stake.TreasuryVoteInvalid {
-					continue
-				}
-
-				// Append tspend hash and vote bits
-				tVotes = append(tVotes, tspendHash[:]...)
-				tVotes = append(tVotes, byte(tspendVote))
-			}
-			if len(tVotes) > 2 {
+			if tVotes := treasuryVotes[*ticketHash]; len(tVotes) > 2 {
 				// Vote was appended. Create output and flip
 				// script version.
 				var b txscript.ScriptBuilder
