@@ -863,3 +863,20 @@ func TestCurrentAddressAndPersistSyncAccounts(t *testing.T) {
 		t.Fatalf("account %d address moved from %v to %v after a sync of account 0", acct, want, got)
 	}
 }
+
+// TestNextAddressDeferredInTx ensures that nextAddress refuses both a slice to
+// defer the update to and a transaction to write it in.
+func TestNextAddressDeferredInTx(t *testing.T) {
+	ctx := context.Background()
+	cfg := basicWalletConfig
+	w, teardown := testWallet(ctx, t, &cfg, nil)
+	defer teardown()
+	err := walletdb.Update(ctx, w.db, func(dbtx walletdb.ReadWriteTx) error {
+		var updates accountBranchChildUpdates
+		_, err := w.nextAddress(ctx, "", &updates, dbtx, "", 0, udb.ExternalBranch)
+		return err
+	})
+	if !errors.Is(err, errors.Bug) {
+		t.Errorf("nextAddress: %v, want %v", err, errors.Bug)
+	}
+}

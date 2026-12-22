@@ -1,0 +1,564 @@
+// Copyright (c) 2026 The Monetarium developers
+// Use of this source code is governed by an ISC
+// license that can be found in the LICENSE file.
+
+package wallet
+
+import (
+	"context"
+	"math/big"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jrick/bitset"
+	"github.com/monetarium/monetarium-node/chaincfg/chainhash"
+	"github.com/monetarium/monetarium-node/cointype"
+	"github.com/monetarium/monetarium-node/gcs/blockcf2"
+	"github.com/monetarium/monetarium-node/txscript/stdaddr"
+	"github.com/monetarium/monetarium-node/wire"
+	"github.com/monetarium/monetarium-wallet/errors"
+	"github.com/monetarium/monetarium-wallet/wallet/udb"
+	"github.com/monetarium/monetarium-wallet/wallet/walletdb"
+)
+
+// addressLockWallet returns an unlocked wallet with three mined outputs of
+// each of VAR and SKA1, worth 1000 coins each.
+func addressLockWallet(ctx context.Context, t *testing.T) (w *Wallet, teardown func()) {
+	t.Helper()
+	cfg := basicWalletConfig
+	w, teardown = testWallet(ctx, t, &cfg, nil)
+	w.SetNetworkBackend(mockNetwork{})
+	if err := w.Unlock(ctx, testPrivPass, nil); err != nil {
+		t.Fatal(err)
+	}
+	var txs []*wire.MsgTx
+	for i := byte(1); i <= 6; i++ {
+		addr, err := w.NewInternalAddress(ctx, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx := wire.NewMsgTx()
+		tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: chainhash.Hash{i}}, 0, nil))
+		tx.AddTxOut(coinOutput(addr, cointype.CoinType(i%2), 1000))
+		txs = append(txs, tx)
+	}
+	var forest SidechainForest
+	prev := cfg.Params.GenesisBlock.Header
+	for i := range 2 {
+		header := wire.BlockHeader{
+			PrevBlock: prev.BlockHash(),
+			VoteBits:  1,
+			Bits:      cfg.Params.PowLimitBits,
+			SBits:     2e8,
+			Height:    prev.Height + 1,
+			Timestamp: prev.Timestamp.Add(time.Minute),
+		}
+		filter, err := blockcf2.Regular(&wire.MsgBlock{Header: header}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash := header.BlockHash()
+		relevant := make(map[chainhash.Hash][]*wire.MsgTx)
+		if i == 0 {
+			relevant[hash] = txs
+		}
+		chain := []*BlockNode{NewBlockNode(&header, &hash, filter)}
+		if _, err := w.ChainSwitch(ctx, &forest, chain, relevant); err != nil {
+			t.Fatal(err)
+		}
+		prev = header
+	}
+	return w, teardown
+}
+
+// coinOutput returns an output paying a whole number of coins to addr.
+func coinOutput(addr stdaddr.Address, ct cointype.CoinType, coins int64) *wire.TxOut {
+	version, script := addr.PaymentScript()
+	out := &wire.TxOut{Version: version, PkScript: script, CoinType: ct}
+	if ct.IsSKA() {
+		out.SKAValue = new(big.Int).Mul(big.NewInt(coins), big.NewInt(1e18))
+	} else {
+		out.Value = coins * 1e8
+	}
+	return out
+}
+
+// sendCoins sends a tenth of one output, so that the send has change.
+func sendCoins(ctx context.Context, w *Wallet, ct cointype.CoinType) error {
+	addr, err := stdaddr.NewAddressPubKeyHashEcdsaSecp256k1V0(make([]byte, 20), w.chainParams)
+	if err != nil {
+		return err
+	}
+	_, err = w.SendOutputs(ctx, []*wire.TxOut{coinOutput(addr, ct, 100)}, 0, 0, 1, -1)
+	return err
+}
+
+func authorCoins(ctx context.Context, w *Wallet, ct cointype.CoinType) error {
+	addr, err := stdaddr.NewAddressPubKeyHashEcdsaSecp256k1V0(make([]byte, 20), w.chainParams)
+	if err != nil {
+		return err
+	}
+	_, err = w.NewUnsignedTransaction(ctx, []*wire.TxOut{coinOutput(addr, ct, 100)},
+		cointype.Zero(), 0, 1, OutputSelectionAlgorithmDefault, nil, nil)
+	return err
+}
+
+func consolidateCoins(ctx context.Context, w *Wallet, ct cointype.CoinType) error {
+	_, err := w.ConsolidateWithCoinType(ctx, 10, 0, nil, ct)
+	return err
+}
+
+func multisigCoins(ctx context.Context, w *Wallet, ct cointype.CoinType) error {
+	// The compressed generator point serves as the only key.
+	pubKey := []byte{0x02,
+		0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87, 0x0b, 0x07,
+		0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b, 0x16, 0xf8, 0x17, 0x98}
+	ska := cointype.NewSKAAmount(new(big.Int).Mul(big.NewInt(100), big.NewInt(1e18)))
+	_, _, _, err := w.CreateMultisigTx(ctx, 0, 100e8, ska, [][]byte{pubKey}, 1, 1, ct)
+	return err
+}
+
+type coinOp struct {
+	name string
+	run  func(context.Context, *Wallet, cointype.CoinType) error
+}
+
+// forEachCoin runs f as a subtest for each operation with VAR and with SKA1.
+func forEachCoin(t *testing.T, ops []coinOp, f func(t *testing.T, op coinOp, ct cointype.CoinType)) {
+	for _, op := range ops {
+		for _, ct := range []cointype.CoinType{cointype.CoinTypeVAR, 1} {
+			t.Run(op.name+"/"+ct.String(), func(t *testing.T) {
+				t.Parallel()
+				f(t, op, ct)
+			})
+		}
+	}
+}
+
+// waitBoth waits for both calls to return.  A deadlocked database cannot be
+// closed, so the wallet is only torn down when they do.
+func waitBoth(t *testing.T, teardown func(), names [2]string, done [2]chan error) {
+	t.Helper()
+	timeout := time.After(20 * time.Second)
+	for i := range done {
+		select {
+		case err := <-done[i]:
+			if err != nil {
+				t.Errorf("%s: %v", names[i], err)
+			}
+		case <-timeout:
+			t.Fatalf("%s did not return: deadlock", names[i])
+		}
+	}
+	teardown()
+}
+
+// writerFirstDB opens the first write transaction, calls opened, and returns
+// the transaction only when a NewExternalAddress call is about to open its own.
+type writerFirstDB struct {
+	walletdb.DB
+	once    sync.Once
+	opened  func()
+	waiting chan struct{}
+}
+
+func (db *writerFirstDB) BeginReadWriteTx() (walletdb.ReadWriteTx, error) {
+	if inCallers(".(*Wallet).NewExternalAddress") {
+		close(db.waiting)
+		return db.DB.BeginReadWriteTx()
+	}
+	tx, err := db.DB.BeginReadWriteTx()
+	db.once.Do(func() {
+		db.opened()
+		<-db.waiting
+	})
+	return tx, err
+}
+
+// TestNewAddressDuringWrite ensures that NewExternalAddress does not deadlock
+// with an operation which takes a change address inside of its own write
+// transaction.
+func TestNewAddressDuringWrite(t *testing.T) {
+	forEachCoin(t, []coinOp{
+		{"consolidate", consolidateCoins},
+		{"multisig", multisigCoins},
+	}, func(t *testing.T, op coinOp, ct cointype.CoinType) {
+		ctx := context.Background()
+		w, teardown := addressLockWallet(ctx, t)
+		done := [2]chan error{make(chan error, 1), make(chan error, 1)}
+		w.db = &writerFirstDB{DB: w.db, waiting: make(chan struct{}), opened: func() {
+			go func() {
+				_, err := w.NewExternalAddress(ctx, 0)
+				done[1] <- err
+			}()
+		}}
+		go func() { done[0] <- op.run(ctx, w, ct) }()
+		waitBoth(t, teardown, [2]string{op.name, "NewExternalAddress"}, done)
+	})
+}
+
+// growingCommitDB starts a NewExternalAddress call, by calling start, from
+// inside the read transaction a send authors its transaction in, right before
+// the send takes a change address.  The send goes on when that call commits.
+// The commit grows the database, so it waits for the send's read transaction.
+type growingCommitDB struct {
+	walletdb.DB
+	once       sync.Once
+	start      func()
+	committing chan struct{}
+}
+
+type growingCommitReadTx struct {
+	walletdb.ReadTx
+	db *growingCommitDB
+}
+
+type growingCommitTx struct {
+	walletdb.ReadWriteTx
+	db *growingCommitDB
+}
+
+func (db *growingCommitDB) BeginReadTx() (walletdb.ReadTx, error) {
+	tx, err := db.DB.BeginReadTx()
+	// The voting account check is the last read transaction opened before the
+	// change address is taken.
+	if err == nil && inCallers(".(*p2PKHChangeSource).Script") {
+		return growingCommitReadTx{tx, db}, nil
+	}
+	return tx, err
+}
+
+func (tx growingCommitReadTx) Rollback() error {
+	err := tx.ReadTx.Rollback()
+	tx.db.once.Do(func() {
+		tx.db.start()
+		<-tx.db.committing
+	})
+	return err
+}
+
+func (db *growingCommitDB) BeginReadWriteTx() (walletdb.ReadWriteTx, error) {
+	tx, err := db.DB.BeginReadWriteTx()
+	if err == nil && inCallers(".(*Wallet).NewExternalAddress") {
+		return growingCommitTx{tx, db}, nil
+	}
+	return tx, err
+}
+
+func (tx growingCommitTx) Commit() error {
+	b, err := tx.CreateTopLevelBucket([]byte("grow"))
+	if err != nil {
+		return err
+	}
+	// Larger than the memory map of the test database.
+	if err := b.Put([]byte("grow"), make([]byte, 16<<20)); err != nil {
+		return err
+	}
+	close(tx.db.committing)
+	return tx.ReadWriteTx.Commit()
+}
+
+// TestSendDuringGrowingCommit ensures that a send does not deadlock with a
+// NewExternalAddress call whose commit grows the database.
+func TestSendDuringGrowingCommit(t *testing.T) {
+	forEachCoin(t, []coinOp{
+		{"send", sendCoins},
+		{"author", authorCoins},
+	}, func(t *testing.T, op coinOp, ct cointype.CoinType) {
+		ctx := context.Background()
+		w, teardown := addressLockWallet(ctx, t)
+		done := [2]chan error{make(chan error, 1), make(chan error, 1)}
+		w.db = &growingCommitDB{DB: w.db, committing: make(chan struct{}), start: func() {
+			go func() {
+				_, err := w.NewExternalAddress(ctx, 0)
+				done[1] <- err
+			}()
+		}}
+		go func() { done[0] <- op.run(ctx, w, ct) }()
+		waitBoth(t, teardown, [2]string{op.name, "NewExternalAddress"}, done)
+	})
+}
+
+// lockOrderDB fails the test when a write transaction is opened or committed
+// with addressBuffersMu held.  Only one goroutine may use the wallet.
+type lockOrderDB struct {
+	walletdb.DB
+	t         *testing.T
+	w         *Wallet
+	committed func() // called after each commit, if non-nil
+}
+
+type lockOrderTx struct {
+	walletdb.ReadWriteTx
+	db *lockOrderDB
+}
+
+func (db *lockOrderDB) check(what string) {
+	if !db.w.addressBuffersMu.TryLock() {
+		db.t.Errorf("write transaction %s with addressBuffersMu held", what)
+		return
+	}
+	db.w.addressBuffersMu.Unlock()
+}
+
+func (db *lockOrderDB) BeginReadWriteTx() (walletdb.ReadWriteTx, error) {
+	db.check("opened")
+	tx, err := db.DB.BeginReadWriteTx()
+	if err != nil {
+		return nil, err
+	}
+	return lockOrderTx{tx, db}, nil
+}
+
+func (tx lockOrderTx) Commit() error {
+	tx.db.check("committed")
+	err := tx.ReadWriteTx.Commit()
+	if tx.db.committed != nil {
+		tx.db.committed()
+	}
+	return err
+}
+
+// returnedChildren returns the last returned external and internal child
+// indexes of the default account, as recorded by the database.
+func returnedChildren(ctx context.Context, t *testing.T, w *Wallet) (ext, internal uint32) {
+	t.Helper()
+	err := walletdb.View(ctx, w.db, func(dbtx walletdb.ReadTx) error {
+		props, err := w.manager.AccountProperties(dbtx.ReadBucket(waddrmgrNamespaceKey), 0)
+		if err != nil {
+			return err
+		}
+		ext, internal = props.LastReturnedExternalIndex, props.LastReturnedInternalIndex
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ext, internal
+}
+
+// checkReturned runs f, which must return ext external and internal internal
+// addresses, and ensures that the database records each of them as returned.
+// An index missing there is returned again after a restart.
+func checkReturned(ctx context.Context, t *testing.T, w *Wallet, ext, internal uint32, f func() error) {
+	t.Helper()
+	extBefore, intBefore := returnedChildren(ctx, t, w)
+	if err := f(); err != nil {
+		t.Fatal(err)
+	}
+	extAfter, intAfter := returnedChildren(ctx, t, w)
+	if extAfter-extBefore != ext || intAfter-intBefore != internal {
+		t.Errorf("database records %d external and %d internal addresses returned, want %d and %d",
+			extAfter-extBefore, intAfter-intBefore, ext, internal)
+	}
+	extNext, intNext, err := w.BIP0044BranchNextIndexes(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if extNext != extAfter+1 || intNext != intAfter+1 {
+		t.Errorf("next children %d and %d, but the database records %d and %d as last returned",
+			extNext, intNext, extAfter, intAfter)
+	}
+}
+
+// TestReturnedAddressRecorded ensures that each operation taking an address
+// records it as returned, and holds addressBuffersMu neither while it opens nor
+// while it commits a write transaction.
+func TestReturnedAddressRecorded(t *testing.T) {
+	forEachCoin(t, []coinOp{
+		{"send", sendCoins},
+		{"author", authorCoins},
+		{"consolidate", consolidateCoins},
+		{"multisig", multisigCoins},
+	}, func(t *testing.T, op coinOp, ct cointype.CoinType) {
+		ctx := context.Background()
+		w, teardown := addressLockWallet(ctx, t)
+		defer teardown()
+		w.db = &lockOrderDB{DB: w.db, t: t, w: w}
+		checkReturned(ctx, t, w, 0, 1, func() error { return op.run(ctx, w, ct) })
+	})
+
+	for _, tc := range []struct {
+		name          string
+		ext, internal uint32
+		run           func(context.Context, *Wallet) error
+	}{
+		{"external", 1, 0, func(ctx context.Context, w *Wallet) error {
+			_, err := w.NewExternalAddress(ctx, 0)
+			return err
+		}},
+		{"internal", 0, 1, func(ctx context.Context, w *Wallet) error {
+			_, err := w.NewInternalAddress(ctx, 0)
+			return err
+		}},
+		{"change", 0, 1, func(ctx context.Context, w *Wallet) error {
+			_, err := w.NewChangeAddress(ctx, 0)
+			return err
+		}},
+		{"mixed outputs", 0, 3, func(ctx context.Context, w *Wallet) error {
+			_, err := w.makeGen(ctx, 0, udb.InternalBranch)(3)
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			w, teardown := addressLockWallet(ctx, t)
+			defer teardown()
+			w.db = &lockOrderDB{DB: w.db, t: t, w: w}
+			checkReturned(ctx, t, w, tc.ext, tc.internal, func() error { return tc.run(ctx, w) })
+		})
+	}
+}
+
+// TestMixOutputChangeRecorded is TestReturnedAddressRecorded for the change
+// address of a mix.
+func TestMixOutputChangeRecorded(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	p := newPurchaseFixture(ctx, t)
+	p.pastSVH(ctx, t) // a ticket price above the smaller mixed amounts
+	tx := p.fund(ctx, t, true, 1e8)
+	p.w.mixSems = newMixSemaphores(1)
+
+	// No mix client runs, so the mix waits until it is cancelled.  The only
+	// commit before that records the change address.
+	p.w.db = &lockOrderDB{DB: p.w.db, t: t, w: p.w, committed: cancel}
+	hash := tx.TxHash()
+	checkReturned(context.Background(), t, p.w, 0, 1, func() error {
+		err := p.w.MixOutput(ctx, wire.NewOutPoint(&hash, 0, wire.TxTreeRegular), 0, 0, udb.InternalBranch)
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("MixOutput: %v, want %v", err, context.Canceled)
+		}
+		return nil
+	})
+}
+
+// TestPurchaseAddressesRecorded ensures that a ticket purchase records its
+// voting and subsidy addresses as returned, and the external address with the
+// child index of the voting address, which signs messages sent to a VSP.
+func TestPurchaseAddressesRecorded(t *testing.T) {
+	ctx := context.Background()
+	p := newPurchaseFixture(ctx, t)
+	p.pastSVH(ctx, t)
+	p.fund(ctx, t, true, 1e8)
+
+	p.w.db = &lockOrderDB{DB: p.w.db, t: t, w: p.w}
+	_, intBefore := returnedChildren(ctx, t, p.w)
+	_, err := p.w.PurchaseTickets(ctx, mockNetwork{}, &PurchaseTicketsRequest{Count: 1, MinConf: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The split takes an internal address and a change address before the
+	// voting address, and the subsidy address follows it.
+	vote := intBefore + 3
+	ext, internal := returnedChildren(ctx, t, p.w)
+	if ext != vote || internal != vote+1 {
+		t.Errorf("last returned children %d and %d, want %d and %d", ext, internal, vote, vote+1)
+	}
+}
+
+// TestNewAddressErrorClosesTx ensures that an address refused by the gap limit
+// policy is not recorded, and leaves no transaction open, which would block
+// every later write.
+func TestNewAddressErrorClosesTx(t *testing.T) {
+	ctx := context.Background()
+	w, teardown := addressLockWallet(ctx, t)
+	checkReturned(ctx, t, w, w.gapLimit, 0, func() error {
+		for range w.gapLimit {
+			if _, err := w.NewExternalAddress(ctx, 0, WithGapPolicyError()); err != nil {
+				return err
+			}
+		}
+		_, err := w.NewExternalAddress(ctx, 0, WithGapPolicyError())
+		if !errors.Is(err, errors.Policy) {
+			t.Errorf("address past the gap limit: %v, want %v", err, errors.Policy)
+		}
+		return nil
+	})
+	done := [2]chan error{make(chan error, 1), make(chan error, 1)}
+	for i := range done {
+		go func() {
+			_, err := w.NewInternalAddress(ctx, 0)
+			done[i] <- err
+		}()
+	}
+	waitBoth(t, teardown, [2]string{"NewInternalAddress", "NewInternalAddress"}, done)
+}
+
+// usedAddressNetwork reports the addresses in used as used.
+type usedAddressNetwork struct {
+	mockNetwork
+	used map[string]bool
+}
+
+func (n *usedAddressNetwork) UsedAddresses(_ context.Context, addrs []stdaddr.Address) (bitset.Bytes, error) {
+	bits := bitset.NewBytes(len(addrs))
+	for i, addr := range addrs {
+		if n.used[addr.String()] {
+			bits.Set(i)
+		}
+	}
+	return bits, nil
+}
+
+// TestDiscoveryLockOrder ensures that discovering accounts and their addresses
+// holds addressBuffersMu neither while it opens nor while it commits a write
+// transaction, and that the discovered account is usable.
+func TestDiscoveryLockOrder(t *testing.T) {
+	ctx := context.Background()
+	cfg := basicWalletConfig
+	cfg.DisableCoinTypeUpgrades = true
+	cfg.AccountGapLimit = 10
+	w, teardown := testWallet(ctx, t, &cfg, nil)
+	defer teardown()
+	if err := w.Unlock(ctx, testPrivPass, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Another wallet on the same seed used external child 4 of account 2.
+	const account, child = 2, 4
+	network := &usedAddressNetwork{used: make(map[string]bool)}
+	err := walletdb.View(ctx, w.db, func(dbtx walletdb.ReadTx) error {
+		coinTypeKey, err := w.manager.CoinTypePrivKey(dbtx)
+		if err != nil {
+			return err
+		}
+		acctKey, err := coinTypeKey.Child(1<<31 + account)
+		if err != nil {
+			return err
+		}
+		extKey, _, err := deriveBranches(acctKey.Neuter())
+		if err != nil {
+			return err
+		}
+		addr, err := deriveChildAddress(extKey, child, w.chainParams)
+		if err != nil {
+			return err
+		}
+		network.used[addr.String()] = true
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w.db = &lockOrderDB{DB: w.db, t: t, w: w}
+	err = w.DiscoverActiveAddresses(ctx, network, &w.chainParams.GenesisHash, true, w.GapLimit())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, acct := range []uint32{1, account} {
+		if _, _, err := w.BIP0044BranchNextIndexes(ctx, acct); err != nil {
+			t.Errorf("account %d was not discovered: %v", acct, err)
+		}
+	}
+	addr, err := w.NewExternalAddress(ctx, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, got := addr.(BIP0044Address).Path(); got != child+1 {
+		t.Errorf("next external child %d, want %d", got, child+1)
+	}
+}

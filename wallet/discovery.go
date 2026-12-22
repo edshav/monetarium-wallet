@@ -798,7 +798,6 @@ func (w *Wallet) DiscoverActiveAddresses(ctx context.Context, n NetworkBackend, 
 		if lastUsed != 0 {
 			var lastRecorded uint32
 			acctXpubs := make(map[uint32]*hd.ExtendedKey)
-			w.addressBuffersMu.Lock()
 			err := walletdb.Update(ctx, w.db, func(tx walletdb.ReadWriteTx) error {
 				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 				var err error
@@ -817,29 +816,31 @@ func (w *Wallet) DiscoverActiveAddresses(ctx context.Context, n NetworkBackend, 
 					}
 					acctXpubs[acct] = xpub
 				}
+
+				// Add the buffers before the commit, so that no
+				// reader sees a recorded account without them.
+				w.addressBuffersMu.Lock()
+				defer w.addressBuffersMu.Unlock()
+				for acct := lastRecorded + 1; acct <= lastUsed; acct++ {
+					_, ok := w.addressBuffers[acct]
+					if !ok {
+						xpub := acctXpubs[acct]
+						extKey, intKey, err := deriveBranches(xpub)
+						if err != nil {
+							return err
+						}
+						w.addressBuffers[acct] = &bip0044AccountData{
+							xpub:        xpub,
+							albExternal: addressBuffer{branchXpub: extKey},
+							albInternal: addressBuffer{branchXpub: intKey},
+						}
+					}
+				}
 				return nil
 			})
 			if err != nil {
-				w.addressBuffersMu.Unlock()
 				return errors.E(op, err)
 			}
-			for acct := lastRecorded + 1; acct <= lastUsed; acct++ {
-				_, ok := w.addressBuffers[acct]
-				if !ok {
-					xpub := acctXpubs[acct]
-					extKey, intKey, err := deriveBranches(xpub)
-					if err != nil {
-						w.addressBuffersMu.Unlock()
-						return errors.E(op, err)
-					}
-					w.addressBuffers[acct] = &bip0044AccountData{
-						xpub:        xpub,
-						albExternal: addressBuffer{branchXpub: extKey},
-						albInternal: addressBuffer{branchXpub: intKey},
-					}
-				}
-			}
-			w.addressBuffersMu.Unlock()
 		}
 	}
 
@@ -914,9 +915,6 @@ func (w *Wallet) DiscoverActiveAddresses(ctx context.Context, n NetworkBackend, 
 			}
 		}
 
-		// To avoid deadlocks lock mutex before grabbing DB transaction, this is
-		// what we do in other places.
-		w.addressBuffersMu.Lock()
 		err = walletdb.Update(ctx, w.db, func(dbtx walletdb.ReadWriteTx) error {
 			ns := dbtx.ReadBucket(waddrmgrNamespaceKey)
 			if u.extLastUsed < hd.HardenedKeyStart {
@@ -939,7 +937,10 @@ func (w *Wallet) DiscoverActiveAddresses(ctx context.Context, n NetworkBackend, 
 
 			// Update last used index and cursor for this account's address
 			// buffers.  The cursor must not be reset backwards to avoid the
-			// possibility of address reuse.
+			// possibility of address reuse.  To avoid deadlocks, the mutex
+			// is locked only with the DB transaction open (see nextAddress).
+			w.addressBuffersMu.Lock()
+			defer w.addressBuffersMu.Unlock()
 			acctData := w.addressBuffers[acct]
 			extern := &acctData.albExternal
 			if props.LastUsedExternalIndex+1 > extern.lastUsed+1 {
@@ -959,7 +960,6 @@ func (w *Wallet) DiscoverActiveAddresses(ctx context.Context, n NetworkBackend, 
 			}
 			return nil
 		})
-		w.addressBuffersMu.Unlock()
 		if err != nil {
 			return errors.E(op, err)
 		}

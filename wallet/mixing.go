@@ -54,12 +54,11 @@ func (w *Wallet) makeGen(ctx context.Context, account, branch uint32) mixclient.
 
 	gen := func(mcount uint32) (wire.MixVect, error) {
 		gen := make(wire.MixVect, mcount)
-		var updates []func(walletdb.ReadWriteTx) error
+		var updates accountBranchChildUpdates
 
 		for i := uint32(0); i < mcount; i++ {
-			persist := w.deferPersistReturnedChild(ctx, &updates)
 			const accountName = "" // not used, so can be faked.
-			mixAddr, err := w.nextAddress(ctx, op, persist,
+			mixAddr, err := w.nextAddress(ctx, op, &updates, nil,
 				accountName, account, branch, WithGapPolicyIgnore())
 			if err != nil {
 				return nil, err
@@ -71,14 +70,7 @@ func (w *Wallet) makeGen(ctx context.Context, account, branch uint32) mixclient.
 			gen[i] = *hash160er.Hash160()
 		}
 
-		err := walletdb.Update(ctx, w.db, func(dbtx walletdb.ReadWriteTx) error {
-			for _, f := range updates {
-				if err := f(dbtx); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
+		err := updates.UpdateDB(ctx, w, nil)
 		if err != nil {
 			return nil, errors.E(op, err)
 		}
@@ -412,9 +404,8 @@ SplitPoints:
 
 	var change *wire.TxOut
 	if changeValue > 0 {
-		persist := w.persistReturnedChild(ctx, nil)
 		const accountName = "" // not used, so can be faked.
-		addr, err := w.nextAddress(ctx, op, persist,
+		addr, err := w.nextAddress(ctx, op, nil, nil,
 			accountName, changeAccount, udb.InternalBranch, WithGapPolicyIgnore())
 		if err != nil {
 			return errors.E(op, err)
