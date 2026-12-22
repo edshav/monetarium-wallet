@@ -420,6 +420,25 @@ func TestReturnedAddressRecorded(t *testing.T) {
 	}
 }
 
+// TestChangelessSendRecordsNoAddress ensures that a send without change, which
+// takes no address, records none as returned.
+func TestChangelessSendRecordsNoAddress(t *testing.T) {
+	forEachCoin(t, []coinOp{{"send", func(ctx context.Context, w *Wallet, ct cointype.CoinType) error {
+		addr, err := stdaddr.NewAddressPubKeyHashEcdsaSecp256k1V0(make([]byte, 20), w.chainParams)
+		if err != nil {
+			return err
+		}
+		// A whole wallet output, which also pays the fee.
+		_, err = w.SendOutputs(ctx, []*wire.TxOut{coinOutput(addr, ct, 1000)}, 0, 0, 1, 0)
+		return err
+	}}}, func(t *testing.T, op coinOp, ct cointype.CoinType) {
+		ctx := context.Background()
+		w, teardown := addressLockWallet(ctx, t)
+		defer teardown()
+		checkReturned(ctx, t, w, 0, 0, func() error { return op.run(ctx, w, ct) })
+	})
+}
+
 // TestMixOutputChangeRecorded is TestReturnedAddressRecorded for the change
 // address of a mix.
 func TestMixOutputChangeRecorded(t *testing.T) {
