@@ -38,10 +38,7 @@ func TestWebsocketRejectedClientReleased(t *testing.T) {
 
 	url := "ws://" + lis.Addr().String() + "/ws"
 	for i := 0; i < 10; i++ {
-		conn, _, err := websocket.DefaultDialer.Dial(url, nil)
-		if err != nil {
-			t.Fatalf("dial %d: %v", i, err)
-		}
+		conn := dialWhenSlotFree(t, url, i)
 		for j := 0; j < 2; j++ {
 			if err := conn.WriteMessage(websocket.TextMessage, []byte(`{}`)); err != nil {
 				t.Fatal(err)
@@ -73,6 +70,27 @@ func TestWebsocketRejectedClientReleased(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("%d websocket read goroutines still running after their clients closed", readers)
+}
+
+// dialWhenSlotFree dials url, retrying while the server answers 429.  A client
+// sees its connection close before the server's handler returns and frees the
+// MaxWebsocketClients slot.
+func dialWhenSlotFree(t *testing.T, url string, i int) *websocket.Conn {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		conn, resp, err := websocket.DefaultDialer.Dial(url, nil)
+		if err == nil {
+			return conn
+		}
+		if resp == nil || resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("dial %d: %v", i, err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("dial %d: websocket slot still held after 5s", i)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // TestWebsocketReadClosesRequestsOnQuit checks that the read goroutine closes
