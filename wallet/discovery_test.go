@@ -365,10 +365,10 @@ func TestDiscoveryOffline(t *testing.T) {
 	cfg := basicWalletConfig
 	w, teardown := testWallet(ctx, t, &cfg, nil)
 	defer teardown()
-	offline := OfflineNetworkBackend{}
-	w.SetNetworkBackend(offline)
+	w.SetNetworkBackend(OfflineNetworkBackend{})
 
-	err := w.DiscoverActiveAddresses(ctx, offline, &w.chainParams.GenesisHash, false, w.GapLimit())
+	// The wallet's own backend decides, not the one passed in.
+	err := w.DiscoverActiveAddresses(ctx, &mockNetwork{}, &w.chainParams.GenesisHash, false, w.GapLimit())
 	if err != nil {
 		t.Fatal(err)
 	}
