@@ -88,7 +88,8 @@ func TestSyncLastReturnedAddressMovesRequestedBranch(t *testing.T) {
 // synced, not those of the other branch (the second symptom in #33). With
 // lastUsed 10 and a gap limit of 20, child 30 is exactly lastWatched and no
 // addresses are loaded, so a child past 30 (35) is what drives the
-// LoadTxFilter call: external children 31 to 35.
+// LoadTxFilter call: external children 31 to 36, the last of which is the
+// next address of the branch.
 func TestSyncLastReturnedAddressLoadsExternalBranchAddresses(t *testing.T) {
 	ctx := context.Background()
 	cfg := basicWalletConfig
@@ -111,7 +112,7 @@ func TestSyncLastReturnedAddressLoadsExternalBranchAddresses(t *testing.T) {
 	w.addressBuffersMu.Lock()
 	extXpub := w.addressBuffers[0].albExternal.branchXpub
 	w.addressBuffersMu.Unlock()
-	want, err := deriveChildAddresses(extXpub, 10+w.gapLimit+1, 35-(10+w.gapLimit),
+	want, err := deriveChildAddresses(extXpub, 10+w.gapLimit+1, 36-(10+w.gapLimit),
 		w.chainParams)
 	if err != nil {
 		t.Fatal(err)
@@ -122,7 +123,7 @@ func TestSyncLastReturnedAddressLoadsExternalBranchAddresses(t *testing.T) {
 
 	got := network.loadTxFilterAddrs
 	if len(got) != len(want) {
-		t.Fatalf("LoadTxFilter got %d addresses, want %d (external children %d to 35)",
+		t.Fatalf("LoadTxFilter got %d addresses, want %d (external children %d to 36)",
 			len(got), len(want), 10+w.gapLimit+1)
 	}
 	for i := range want {
@@ -130,6 +131,24 @@ func TestSyncLastReturnedAddressLoadsExternalBranchAddresses(t *testing.T) {
 			t.Fatalf("LoadTxFilter address %d: got %v, want external child address %v",
 				i, got[i], want[i])
 		}
+	}
+}
+
+// TestSyncLastReturnedAddressWithinGapLimit verifies that a sync up to the last
+// address which is already watched does not need the network backend.
+func TestSyncLastReturnedAddressWithinGapLimit(t *testing.T) {
+	ctx := context.Background()
+	cfg := basicWalletConfig
+	w, teardown := testWallet(ctx, t, &cfg, nil)
+	defer teardown()
+	w.addressBuffers[0].albExternal.lastUsed = 10
+	network := &recordingNetwork{}
+	w.SetNetworkBackend(network)
+	if err := w.SyncLastReturnedAddress(ctx, 0, udb.ExternalBranch, 10+w.gapLimit); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(network.loadTxFilterAddrs); n != 0 {
+		t.Errorf("LoadTxFilter got %d addresses, want none", n)
 	}
 }
 

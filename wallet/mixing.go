@@ -58,8 +58,12 @@ func (w *Wallet) makeGen(ctx context.Context, account, branch uint32) mixclient.
 
 		for i := uint32(0); i < mcount; i++ {
 			const accountName = "" // not used, so can be faked.
-			mixAddr, err := w.nextAddress(ctx, op, &updates, nil,
-				accountName, account, branch, WithGapPolicyIgnore())
+			var mixAddr stdaddr.Address
+			err := w.retryUnwatched(ctx, func() (err error) {
+				mixAddr, err = w.nextAddress(ctx, op, &updates, nil,
+					accountName, account, branch, WithGapPolicyIgnore())
+				return err
+			})
 			if err != nil {
 				return nil, err
 			}
