@@ -968,8 +968,9 @@ func (w *Wallet) DiscoverActiveAddresses(ctx context.Context, n NetworkBackend, 
 	// Watch the addresses the discovery moved the accounts to.  This loads
 	// nothing while there are blocks to rescan, as during a sync, which loads
 	// all filters after its discovery.  The wallet may have changed its
-	// backend since the discovery began, so n is not used.
-	if n, err := w.NetworkBackend(); err == nil {
+	// backend since the discovery began, so n is not used.  The offline
+	// backend has no filter to load.
+	if n, err := w.NetworkBackend(); err == nil && n != (OfflineNetworkBackend{}) {
 		_, err := w.watchHDAddrs(ctx, false, n)
 		if err == nil {
 			err = ctx.Err()

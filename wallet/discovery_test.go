@@ -357,6 +357,34 @@ func TestDiscoveryReplacedBackend(t *testing.T) {
 	n.checkNextWatched(ctx, t, w, 0)
 }
 
+// TestDiscoveryOffline ensures that a discovery on an offline wallet, which
+// cannot load a filter, succeeds and upgrades the coin type, and does not count
+// the addresses as watched: the first block of a later backend loads them.
+func TestDiscoveryOffline(t *testing.T) {
+	ctx := context.Background()
+	cfg := basicWalletConfig
+	w, teardown := testWallet(ctx, t, &cfg, nil)
+	defer teardown()
+	offline := OfflineNetworkBackend{}
+	w.SetNetworkBackend(offline)
+
+	err := w.DiscoverActiveAddresses(ctx, offline, &w.chainParams.GenesisHash, false, w.GapLimit())
+	if err != nil {
+		t.Fatal(err)
+	}
+	coinType, err := w.CoinType(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, slip0044 := udb.CoinTypes(w.chainParams); coinType != slip0044 {
+		t.Fatalf("coin type %d, want %d", coinType, slip0044)
+	}
+	n := &discoveryNetwork{watched: make(map[string]bool)}
+	w.SetNetworkBackend(n)
+	attachBlock(ctx, t, w)
+	n.checkNextWatched(ctx, t, w, 0)
+}
+
 // TestDiscoveryDuringSync ensures that a discovery loads no filter while the
 // wallet has blocks to rescan: a sync loads all of them after its discovery.
 func TestDiscoveryDuringSync(t *testing.T) {
