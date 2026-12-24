@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/monetarium/monetarium-node/chaincfg/chainhash"
 	"github.com/monetarium/monetarium-node/cointype"
+	"github.com/monetarium/monetarium-node/dcrec/secp256k1"
 	"github.com/monetarium/monetarium-node/hdkeychain"
 	"github.com/monetarium/monetarium-node/txscript/stdaddr"
 	"github.com/monetarium/monetarium-node/wire"
@@ -1851,6 +1853,117 @@ func TestNewAccountFilterLoad(t *testing.T) {
 			if !network.watches(addr) {
 				t.Errorf("returned child %d of account %d without watching it", child, account)
 			}
+		}
+	}
+}
+
+// TestAccountDuringFilterLoad ensures that the first address of an account which
+// is recorded while all filters are loaded, after the load read the accounts from
+// the database, is not skipped, and is watched by the backend of that load.
+func TestAccountDuringFilterLoad(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		add  func(context.Context, *testing.T, *Wallet) uint32
+	}{
+		{"new", func(ctx context.Context, t *testing.T, w *Wallet) uint32 {
+			account, err := w.NextAccount(ctx, "new")
+			if err != nil {
+				t.Error(err)
+			}
+			return account
+		}},
+		{"imported", func(ctx context.Context, t *testing.T, w *Wallet) uint32 {
+			return importXpub(ctx, t, w, 1)
+		}},
+	} {
+		for _, replaced := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, backend replaced %v", tc.name, replaced), func(t *testing.T) {
+				ctx := context.Background()
+				w, teardown := addressLockWallet(ctx, t)
+				defer teardown()
+				w.accountGapLimit = 1 // allow one account without history
+				network := &batchNetwork{}
+				w.SetNetworkBackend(network)
+				if replaced {
+					network = &batchNetwork{}
+				}
+
+				var account uint32
+				var once sync.Once
+				db := w.db
+				w.db = hookDB{db, func() {
+					once.Do(func() {
+						w.db = db
+						account = tc.add(ctx, t, w)
+					})
+				}, func() {}}
+				if err := w.LoadActiveDataFilters(ctx, network, true); err != nil {
+					t.Fatal(err)
+				}
+				w.SetNetworkBackend(network)
+				if account == 0 {
+					t.Fatal("no account was added during the load")
+				}
+				ad := w.addressBuffers[account]
+				for _, r := range []watchedRange{ad.albExternal.watched, ad.albInternal.watched} {
+					if r.first != 0 || r.end != w.gapLimit {
+						t.Errorf("loaded children %d to %d, want 0 to %d", r.first, r.end, w.gapLimit)
+					}
+				}
+
+				for _, next := range []func(context.Context, uint32, ...NextAddressCallOption) (stdaddr.Address, error){
+					w.NewExternalAddress, w.NewInternalAddress,
+				} {
+					addr, err := next(ctx, account)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if child := childOf(t, w, addr); child != 0 {
+						t.Errorf("the first address is child %d, want 0", child)
+					}
+					if !network.watches(addr) {
+						t.Errorf("returned %v without watching it", addr)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestDeriveErrorFilterLoad ensures that a load of all filters which fails to
+// derive an address returns that error only after the call to the network backend
+// has ended, and leaves no goroutine behind.
+func TestDeriveErrorFilterLoad(t *testing.T) {
+	ctx := context.Background()
+	w, teardown := addressLockWallet(ctx, t)
+	defer teardown()
+	var loading atomic.Int32
+	network := &batchNetwork{load: func(ctx context.Context, _ int) error {
+		loading.Add(1)
+		defer loading.Add(-1)
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+	// The external branch of the account is loaded before this one.
+	w.addressBuffers[0].albInternal.branchXpub.Zero()
+
+	err := w.LoadActiveDataFilters(ctx, network, true)
+	if !errors.Is(err, secp256k1.ErrPubKeyInvalidLen) {
+		t.Errorf("error %v, want %v", err, secp256k1.ErrPubKeyInvalidLen)
+	}
+	if loading.Load() != 0 {
+		t.Error("returned before the call to the network backend ended")
+	}
+	if network.calls != 1 {
+		t.Errorf("%d calls to the network backend, want 1", network.calls)
+	}
+	buf := make([]byte, 1<<20)
+	for end := time.Now().Add(10 * time.Second); ; runtime.Gosched() {
+		if !bytes.Contains(buf[:runtime.Stack(buf, true)], []byte("watchHDAddrs.func")) {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("a goroutine of the load never ends")
 		}
 	}
 }

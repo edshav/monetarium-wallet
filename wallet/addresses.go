@@ -542,6 +542,9 @@ func (*unwatchedError) Error() string {
 // The network backend may not answer for long, so f must have ended its database
 // transactions, and retryUnwatched must not be called inside of any, or with the
 // address buffers mutex locked.
+//
+// The rounds have no limit.  Another load follows only when the branch or its
+// filter changed during the last one, and none follows once ctx is done.
 func (w *Wallet) retryUnwatched(ctx context.Context, f func() error) error {
 	for {
 		err := f()

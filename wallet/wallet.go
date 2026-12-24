@@ -1589,7 +1589,13 @@ func (w *Wallet) watchHDAddrs(ctx context.Context, firstWatch bool, n NetworkBac
 	var hdBranches []hdBranch
 	w.addressBuffersMu.Lock()
 	for acct, ad := range w.addressBuffers {
-		hd := hdAccounts[acct]
+		hd, ok := hdAccounts[acct]
+		if !ok {
+			// The account was recorded after the read above, or is not
+			// yet, so none of its addresses are known to be used.
+			const none = ^uint32(0)
+			hd = hdAccount{none, none, none, none}
+		}
 
 		// Update the in-memory address tracking with the latest last
 		// used index retreived from the db.
@@ -1675,6 +1681,8 @@ func (w *Wallet) watchHDAddrs(ctx context.Context, firstWatch bool, n NetworkBac
 	}
 	close(watchAddrs)
 	if deriveError != nil {
+		cancel()
+		<-watchError // the goroutine above has ended
 		return 0, deriveError
 	}
 	err = <-watchError
