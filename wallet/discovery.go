@@ -831,8 +831,8 @@ func (w *Wallet) DiscoverActiveAddresses(ctx context.Context, n NetworkBackend, 
 						}
 						w.addressBuffers[acct] = &bip0044AccountData{
 							xpub:        xpub,
-							albExternal: addressBuffer{branchXpub: extKey},
-							albInternal: addressBuffer{branchXpub: intKey},
+							albExternal: addressBuffer{branchXpub: extKey, lastUsed: ^uint32(0)},
+							albInternal: addressBuffer{branchXpub: intKey, lastUsed: ^uint32(0)},
 						}
 					}
 				}

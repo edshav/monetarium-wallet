@@ -248,6 +248,51 @@ func TestDiscoveryWatchesAddresses(t *testing.T) {
 	}
 }
 
+// TestDiscoveryUnusedBranch ensures that a discovery skips no address of the
+// branches without usage in the accounts it finds: the next one is child 0, as
+// after a restart, and every address up to the gap limit is watched.
+func TestDiscoveryUnusedBranch(t *testing.T) {
+	ctx := context.Background()
+	w, used, _ := discoveryWallet(ctx, t)
+	n := runningWallet(ctx, t, w, used)
+	err := w.DiscoverActiveAddresses(ctx, n, &w.chainParams.GenesisHash, true, w.GapLimit())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		account uint32
+		next    func(context.Context, uint32, ...NextAddressCallOption) (stdaddr.Address, error)
+		want    uint32
+	}{
+		{"unused external", 1, w.NewExternalAddress, 0},
+		{"unused internal", 1, w.NewInternalAddress, 0},
+		{"used external", discoveredAccount, w.NewExternalAddress, discoveredChild + 1},
+		{"unused internal of a used account", discoveredAccount, w.NewInternalAddress, 0},
+	} {
+		addr, err := tc.next(ctx, tc.account)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if child := childOf(t, w, addr); child != tc.want {
+			t.Errorf("%s: returned child %d, want %d", tc.name, child, tc.want)
+		}
+		if !n.watched[addr.String()] {
+			t.Errorf("%s: returned %v without watching it", tc.name, addr)
+		}
+	}
+	// The rest of the gap limit.
+	for range w.GapLimit() - 1 {
+		addr, err := w.NewExternalAddress(ctx, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !n.watched[addr.String()] {
+			t.Errorf("returned child %d without watching it", childOf(t, w, addr))
+		}
+	}
+}
+
 // TestDiscoveryWatchesUpgradedAccount ensures that the addresses of the default
 // account are watched after a discovery replaces its keys by a coin type
 // upgrade.
