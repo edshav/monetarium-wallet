@@ -4980,19 +4980,6 @@ func votingXprivFromSeed(seed []byte, params *chaincfg.Params) (*hdkeychain.Exte
 func (w *Wallet) ImportVotingAccount(ctx context.Context, xpriv *hdkeychain.ExtendedKey,
 	passphrase []byte, name string) (uint32, error) {
 	const op errors.Op = "wallet.ImportVotingAccount"
-	var accountN uint32
-	err := walletdb.Update(ctx, w.db, func(dbtx walletdb.ReadWriteTx) error {
-		var err error
-		accountN, err = w.manager.ImportVotingAccount(dbtx, xpriv, passphrase, name)
-		if err != nil {
-			return err
-		}
-		return err
-	})
-	if err != nil {
-		return 0, errors.E(op, err)
-	}
-
 	xpub := xpriv.Neuter()
 
 	extKey, intKey, err := deriveBranches(xpub)
@@ -5000,6 +4987,7 @@ func (w *Wallet) ImportVotingAccount(ctx context.Context, xpriv *hdkeychain.Exte
 		return 0, errors.E(op, err)
 	}
 
+	// Load the addresses first, so that a failed load records no account.
 	// Internal addresses are used in signing messages and are not expected
 	// to be found used on chain.
 	if n, err := w.NetworkBackend(); err == nil {
@@ -5011,6 +4999,19 @@ func (w *Wallet) ImportVotingAccount(ctx context.Context, xpriv *hdkeychain.Exte
 		if err != nil {
 			return 0, errors.E(op, err)
 		}
+	}
+
+	var accountN uint32
+	err = walletdb.Update(ctx, w.db, func(dbtx walletdb.ReadWriteTx) error {
+		var err error
+		accountN, err = w.manager.ImportVotingAccount(dbtx, xpriv, passphrase, name)
+		if err != nil {
+			return err
+		}
+		return err
+	})
+	if err != nil {
+		return 0, errors.E(op, err)
 	}
 
 	defer w.addressBuffersMu.Unlock()

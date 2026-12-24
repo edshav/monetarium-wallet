@@ -1875,6 +1875,13 @@ func TestAccountDuringFilterLoad(t *testing.T) {
 		{"imported", func(ctx context.Context, t *testing.T, w *Wallet) uint32 {
 			return importXpub(ctx, t, w, 1)
 		}},
+		{"voting", func(ctx context.Context, t *testing.T, w *Wallet) uint32 {
+			account, err := w.ImportVotingAccount(ctx, votingKey(t, w), []byte("voting"), "voting")
+			if err != nil {
+				t.Error(err)
+			}
+			return account
+		}},
 	} {
 		for _, replaced := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, backend replaced %v", tc.name, replaced), func(t *testing.T) {
@@ -1911,10 +1918,9 @@ func TestAccountDuringFilterLoad(t *testing.T) {
 					}
 				}
 
-				for _, next := range []func(context.Context, uint32, ...NextAddressCallOption) (stdaddr.Address, error){
-					w.NewExternalAddress, w.NewInternalAddress,
-				} {
-					addr, err := next(ctx, account)
+				// A voting account returns no addresses to requests.
+				for _, branch := range []uint32{udb.ExternalBranch, udb.InternalBranch} {
+					addr, err := w.nextAddress(ctx, "", nil, nil, "", account, branch)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -2017,6 +2023,65 @@ func TestImportedAccountFilterLoad(t *testing.T) {
 				t.Errorf("child %d of branch %d is not watched", child, branch)
 			}
 		}
+	}
+}
+
+// votingKey returns the key of an account to import as a voting account.
+func votingKey(t *testing.T, w *Wallet) *hdkeychain.ExtendedKey {
+	t.Helper()
+	key, err := hdkeychain.NewMaster(bytes.Repeat([]byte{7}, hdkeychain.RecommendedSeedLen), w.chainParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+// TestFailedVotingImport ensures that the import of a voting account whose
+// addresses the network backend fails to load returns the error and records no
+// account: a discovery still works, and so does repeating the import.  Another
+// import under the same name is refused.
+func TestFailedVotingImport(t *testing.T) {
+	ctx := context.Background()
+	w, used, _ := discoveryWallet(ctx, t)
+	n := runningWallet(ctx, t, w, used)
+	discover := func() {
+		t.Helper()
+		err := w.DiscoverActiveAddresses(ctx, n, &w.chainParams.GenesisHash, false, w.GapLimit())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	n.err = errors.New("filter load")
+	_, err := w.ImportVotingAccount(ctx, votingKey(t, w), []byte("voting"), "voting")
+	if !errors.Is(err, n.err) {
+		t.Fatalf("import with a failing filter load: %v, want %v", err, n.err)
+	}
+	if account, err := w.AccountNumber(ctx, "voting"); !errors.Is(err, errors.NotExist) {
+		t.Fatalf("the failed import recorded account %d (error %v)", account, err)
+	}
+	n.err = nil
+	discover()
+
+	account, err := w.ImportVotingAccount(ctx, votingKey(t, w), []byte("voting"), "voting")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for child := range w.gapLimit {
+		addr, err := w.AddressAtIdx(ctx, account, udb.ExternalBranch, child)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !n.watched[addr.String()] {
+			t.Errorf("external child %d is not watched", child)
+		}
+	}
+	discover()
+
+	// The database refuses the same name again.
+	refused, err := w.ImportVotingAccount(ctx, votingKey(t, w), []byte("voting"), "voting")
+	if !errors.Is(err, errors.Exist) {
+		t.Errorf("import under a taken name: account %d, error %v, want %v", refused, err, errors.Exist)
 	}
 }
 
