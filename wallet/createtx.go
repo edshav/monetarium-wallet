@@ -1207,6 +1207,8 @@ func creditScripts(credits []Input) [][]byte {
 // admit a parallel selector to the same prevouts the moment lockedOutpointMu
 // is narrowed in a future refactor; correctness must not rely on the outer
 // mutex's current full-function scope.
+//
+// It may return an unwatchedError, so the caller must use retryUnwatched.
 func (w *Wallet) compressWallet(ctx context.Context, op errors.Op, maxNumIns int, account uint32, changeAddr stdaddr.Address, coinType cointype.CoinType) (*chainhash.Hash, error) {
 	defer w.lockedOutpointMu.Unlock()
 	w.lockedOutpointMu.Lock()
@@ -1545,9 +1547,8 @@ func (w *Wallet) mixedSplit(ctx context.Context, req *PurchaseTicketsRequest, ne
 		return ok
 	}
 
-	w.lockedOutpointMu.Lock()
 	var atx *txauthor.AuthoredTx
-	err = walletdb.View(ctx, w.db, func(dbtx walletdb.ReadTx) error {
+	selectInputs := func(dbtx walletdb.ReadTx) error {
 		_, tipHeight := w.txStore.MainChainTip(dbtx)
 		inputSource := w.txStore.MakeInputSourceWithCoinType(dbtx, req.SourceAccount,
 			req.MinConf, tipHeight, ignoreInput, ticketCoinType)
@@ -1572,8 +1573,12 @@ func (w *Wallet) mixedSplit(ctx context.Context, req *PurchaseTicketsRequest, ne
 			unlockOutpoints = append(unlockOutpoints, prev)
 		}
 		return nil
+	}
+	err = w.retryUnwatched(ctx, func() error {
+		defer w.lockedOutpointMu.Unlock()
+		w.lockedOutpointMu.Lock()
+		return walletdb.View(ctx, w.db, selectInputs)
 	})
-	w.lockedOutpointMu.Unlock()
 	if err != nil {
 		return
 	}

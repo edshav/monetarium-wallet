@@ -55,10 +55,16 @@ func addressLockWallet(ctx context.Context, t *testing.T) (w *Wallet, teardown f
 // attachBlock extends the main chain of w by a block with these transactions.
 func attachBlock(ctx context.Context, t *testing.T, w *Wallet, txs ...*wire.MsgTx) {
 	t.Helper()
+	if err := connectBlock(ctx, w, txs...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func connectBlock(ctx context.Context, w *Wallet, txs ...*wire.MsgTx) error {
 	tip, _ := w.MainChainTip(ctx)
 	prev, err := w.BlockHeader(ctx, &tip)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	header := wire.BlockHeader{
 		PrevBlock: tip,
@@ -70,14 +76,13 @@ func attachBlock(ctx context.Context, t *testing.T, w *Wallet, txs ...*wire.MsgT
 	}
 	filter, err := blockcf2.Regular(&wire.MsgBlock{Header: header}, nil)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	hash := header.BlockHash()
 	var forest SidechainForest
 	chain := []*BlockNode{NewBlockNode(&header, &hash, filter)}
-	if _, err := w.ChainSwitch(ctx, &forest, chain, map[chainhash.Hash][]*wire.MsgTx{hash: txs}); err != nil {
-		t.Fatal(err)
-	}
+	_, err = w.ChainSwitch(ctx, &forest, chain, map[chainhash.Hash][]*wire.MsgTx{hash: txs})
+	return err
 }
 
 // coinOutput returns an output paying a whole number of coins to addr.
@@ -117,7 +122,16 @@ func consolidateCoins(ctx context.Context, w *Wallet, ct cointype.CoinType) erro
 }
 
 func consolidateFrom(ctx context.Context, w *Wallet, ct cointype.CoinType, account uint32) error {
-	_, err := w.ConsolidateWithCoinType(ctx, 10, account, nil, ct)
+	var hash *chainhash.Hash
+	var err error
+	if ct == cointype.CoinTypeVAR {
+		hash, err = w.Consolidate(ctx, 10, account, nil)
+	} else {
+		hash, err = w.ConsolidateWithCoinType(ctx, 10, account, nil, ct)
+	}
+	if err == nil && hash == nil {
+		return errors.New("consolidation returned no transaction hash")
+	}
 	return err
 }
 

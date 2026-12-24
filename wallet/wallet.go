@@ -1513,9 +1513,16 @@ func (w *Wallet) RangeCFiltersV2(ctx context.Context, startBlock, endBlock *Bloc
 // block.  There is no reason to watch addresses if there is a known possibility
 // of not having all relevant transactions.
 //
+// Unless firstWatch is true, n is only used when the wallet has no network
+// backend.  The one of a caller may wrap the wallet's, or have been replaced,
+// and would be loaded with all addresses again.
+//
 // An error may not be returned when ctx is done before everything is loaded.
 func (w *Wallet) watchHDAddrs(ctx context.Context, firstWatch bool, n NetworkBackend) (count uint64, err error) {
 	if !firstWatch {
+		if current, err := w.NetworkBackend(); err == nil {
+			n = current
+		}
 		rp, err := w.RescanPoint(ctx)
 		if err != nil {
 			return 0, err
@@ -1528,9 +1535,6 @@ func (w *Wallet) watchHDAddrs(ctx context.Context, firstWatch bool, n NetworkBac
 	// Read branch keys and child counts for all derived and imported
 	// HD accounts.
 	type hdAccount struct {
-		externalKey, internalKey                   *hdkeychain.ExtendedKey
-		externalCount, internalCount               uint32
-		lastWatchedExternal, lastWatchedInternal   uint32
 		lastReturnedExternal, lastReturnedInternal uint32
 		lastUsedExternal, lastUsedInternal         uint32
 	}
@@ -1554,8 +1558,6 @@ func (w *Wallet) watchHDAddrs(ctx context.Context, firstWatch bool, n NetworkBac
 				return err
 			}
 			hdAccounts[acct] = hdAccount{
-				externalCount:        min(props.LastReturnedExternalIndex+w.gapLimit, hdkeychain.HardenedKeyStart-1),
-				internalCount:        min(props.LastReturnedInternalIndex+w.gapLimit, hdkeychain.HardenedKeyStart-1),
 				lastReturnedExternal: props.LastReturnedExternalIndex,
 				lastReturnedInternal: props.LastReturnedInternalIndex,
 				lastUsedExternal:     props.LastUsedExternalIndex,
@@ -1580,6 +1582,11 @@ func (w *Wallet) watchHDAddrs(ctx context.Context, firstWatch bool, n NetworkBac
 	if err != nil {
 		return 0, err
 	}
+	type hdBranch struct {
+		alb     *addressBuffer
+		toWatch watchedRange
+	}
+	var hdBranches []hdBranch
 	w.addressBuffersMu.Lock()
 	for acct, ad := range w.addressBuffers {
 		hd := hdAccounts[acct]
@@ -1612,16 +1619,11 @@ func (w *Wallet) watchHDAddrs(ctx context.Context, firstWatch bool, n NetworkBac
 			ad.albInternal.lastUsed = hd.lastUsedInternal
 		}
 
-		hd.externalKey = ad.albExternal.branchXpub
-		hd.internalKey = ad.albInternal.branchXpub
-		if firstWatch {
-			ad.albExternal.lastWatched = hd.externalCount
-			ad.albInternal.lastWatched = hd.internalCount
-		} else {
-			hd.lastWatchedExternal = ad.albExternal.lastWatched
-			hd.lastWatchedInternal = ad.albInternal.lastWatched
-		}
-		hdAccounts[acct] = hd
+		hdBranches = append(hdBranches,
+			hdBranch{&ad.albExternal, ad.albExternal.toWatch(n, firstWatch,
+				hd.lastReturnedExternal, w.gapLimit, w.watchLast)},
+			hdBranch{&ad.albInternal, ad.albInternal.toWatch(n, firstWatch,
+				hd.lastReturnedInternal, w.gapLimit, w.watchLast)})
 	}
 	w.addressBuffersMu.Unlock()
 
@@ -1643,13 +1645,10 @@ func (w *Wallet) watchHDAddrs(ctx context.Context, firstWatch bool, n NetworkBac
 	}()
 	var deriveError error
 	loadBranchAddrs := func(branchKey *hdkeychain.ExtendedKey, start, end uint32) {
-		if start == 0 && w.watchLast != 0 && end-w.gapLimit > w.watchLast {
-			start = end - w.gapLimit - w.watchLast
-		}
 		const step = 256
-		for ; start <= end; start += step {
+		for ; start < end; start += step {
 			addrs := make([]stdaddr.Address, 0, step)
-			stop := min(end+1, start+step)
+			stop := min(end, start+step)
 			for child := start; child < stop; child++ {
 				addr, err := deriveChildAddress(branchKey, child, w.chainParams)
 				if errors.Is(err, hdkeychain.ErrInvalidChild) {
@@ -1668,9 +1667,8 @@ func (w *Wallet) watchHDAddrs(ctx context.Context, firstWatch bool, n NetworkBac
 			}
 		}
 	}
-	for _, hd := range hdAccounts {
-		loadBranchAddrs(hd.externalKey, hd.lastWatchedExternal, hd.externalCount)
-		loadBranchAddrs(hd.internalKey, hd.lastWatchedInternal, hd.internalCount)
+	for _, b := range hdBranches {
+		loadBranchAddrs(b.alb.branchXpub, b.toWatch.first, b.toWatch.end)
 		if ctx.Err() != nil || deriveError != nil {
 			break
 		}
@@ -1690,14 +1688,8 @@ func (w *Wallet) watchHDAddrs(ctx context.Context, firstWatch bool, n NetworkBac
 	}
 
 	w.addressBuffersMu.Lock()
-	for acct, hd := range hdAccounts {
-		ad := w.addressBuffers[acct]
-		if ad.albExternal.lastWatched < hd.externalCount {
-			ad.albExternal.lastWatched = hd.externalCount
-		}
-		if ad.albInternal.lastWatched < hd.internalCount {
-			ad.albInternal.lastWatched = hd.internalCount
-		}
+	for _, b := range hdBranches {
+		b.alb.setWatched(b.toWatch)
 	}
 	w.addressBuffersMu.Unlock()
 
@@ -2179,14 +2171,25 @@ func (w *Wallet) blockLocators(dbtx walletdb.ReadTx, sidechain []*BlockNode) ([]
 // will only compress UTXOs in the default account
 func (w *Wallet) Consolidate(ctx context.Context, inputs int, account uint32, address stdaddr.Address) (*chainhash.Hash, error) {
 	// Default to VAR for consolidation
-	return w.compressWallet(ctx, "wallet.Consolidate", inputs, account, address, cointype.CoinTypeVAR)
+	return w.consolidate(ctx, "wallet.Consolidate", inputs, account, address, cointype.CoinTypeVAR)
 }
 
 // ConsolidateWithCoinType consolidates as many UTXOs as are passed in the inputs argument
 // for a specific coin type. If that many UTXOs can not be found, it will use the maximum
 // it finds. This will only compress UTXOs in the specified account.
 func (w *Wallet) ConsolidateWithCoinType(ctx context.Context, inputs int, account uint32, address stdaddr.Address, ct cointype.CoinType) (*chainhash.Hash, error) {
-	return w.compressWallet(ctx, "wallet.ConsolidateWithCoinType", inputs, account, address, ct)
+	return w.consolidate(ctx, "wallet.ConsolidateWithCoinType", inputs, account, address, ct)
+}
+
+func (w *Wallet) consolidate(ctx context.Context, op errors.Op, inputs int, account uint32, address stdaddr.Address, ct cointype.CoinType) (hash *chainhash.Hash, err error) {
+	err = w.retryUnwatched(ctx, func() (err error) {
+		hash, err = w.compressWallet(ctx, op, inputs, account, address, ct)
+		return err
+	})
+	if err != nil {
+		return nil, errors.E(op, err)
+	}
+	return hash, nil
 }
 
 // CreateMultisigTx creates and signs a multisig transaction. For VAR coin type
@@ -2829,7 +2832,20 @@ func (w *Wallet) CurrentAddress(account uint32) (stdaddr.Address, error) {
 // is returned.
 func (w *Wallet) CurrentAddressAndPersist(ctx context.Context, account uint32) (stdaddr.Address, error) {
 	const op errors.Op = "wallet.CurrentAddressAndPersist"
+	var addr stdaddr.Address
+	err := w.retryUnwatched(ctx, func() (err error) {
+		addr, err = w.currentAddressAndPersist(ctx, op, account)
+		return err
+	})
+	if err != nil {
+		return nil, errors.E(op, err)
+	}
+	return addr, nil
+}
 
+// currentAddressAndPersist may return an unwatchedError, so the caller must use
+// retryUnwatched.
+func (w *Wallet) currentAddressAndPersist(ctx context.Context, op errors.Op, account uint32) (stdaddr.Address, error) {
 	w.currentAddressMu.Lock()
 	defer w.currentAddressMu.Unlock()
 
@@ -2860,7 +2876,7 @@ func (w *Wallet) CurrentAddressAndPersist(ctx context.Context, account uint32) (
 	// ignore policy then watches addresses past it in batches of the gap
 	// limit (see nextAddress), where wrapping would reset the cursor that
 	// every caller shares.
-	addr, err := w.NewExternalAddress(ctx, account, WithGapPolicyIgnore())
+	addr, err := w.newExternalAddress(ctx, op, account, WithGapPolicyIgnore())
 	if err != nil {
 		return nil, errors.E(op, err)
 	}
@@ -4992,10 +5008,9 @@ func (w *Wallet) ImportVotingAccount(ctx context.Context, xpriv *hdkeychain.Exte
 	defer w.addressBuffersMu.Unlock()
 	w.addressBuffersMu.Lock()
 	albExternal := addressBuffer{
-		branchXpub:  extKey,
-		lastUsed:    ^uint32(0),
-		cursor:      0,
-		lastWatched: w.gapLimit - 1,
+		branchXpub: extKey,
+		lastUsed:   ^uint32(0),
+		cursor:     0,
 	}
 	albInternal := albExternal
 	albInternal.branchXpub = intKey
@@ -5052,10 +5067,9 @@ func (w *Wallet) ImportXpubAccount(ctx context.Context, name string, xpub *hdkey
 	defer w.addressBuffersMu.Unlock()
 	w.addressBuffersMu.Lock()
 	albExternal := addressBuffer{
-		branchXpub:  extKey,
-		lastUsed:    ^uint32(0),
-		cursor:      0,
-		lastWatched: w.gapLimit - 1,
+		branchXpub: extKey,
+		lastUsed:   ^uint32(0),
+		cursor:     0,
 	}
 	albInternal := albExternal
 	albInternal.branchXpub = intKey

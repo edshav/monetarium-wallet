@@ -7,6 +7,7 @@ package wallet
 import (
 	"context"
 	"encoding/binary"
+	"reflect"
 
 	"github.com/monetarium/monetarium-node/chaincfg"
 	"github.com/monetarium/monetarium-node/dcrutil"
@@ -449,14 +450,32 @@ func WithGapPolicyWrap() NextAddressCallOption {
 	return withGapPolicy(gapPolicyWrap)
 }
 
+// watchedRange is a range of children of an account branch, without end, which
+// are loaded into the transaction filter of a network backend.
+type watchedRange struct {
+	network    NetworkBackend
+	reloads    uint32 // how many times the filter was loaded anew before
+	first, end uint32
+}
+
+// sameBackend returns whether a and b are the same network backend.  Backends of
+// a type which can not be compared all count as the same one of their type.
+func sameBackend(a, b NetworkBackend) bool {
+	return reflect.TypeOf(a) == reflect.TypeOf(b) &&
+		(!reflect.ValueOf(a).Comparable() || !reflect.ValueOf(b).Comparable() || a == b)
+}
+
 type addressBuffer struct {
 	branchXpub *hdkeychain.ExtendedKey
 	lastUsed   uint32
 	// cursor is added to lastUsed to derive child index
 	// warning: this is not decremented after errors, and therefore may refer
 	// to children beyond the last returned child recorded in the database.
-	cursor      uint32
-	lastWatched uint32
+	cursor uint32
+	// returnedEnd is one past the highest child returned since the wallet
+	// was opened.  The cursor may be behind it after it wrapped around.
+	returnedEnd uint32
+	watched     watchedRange
 	// current is the child getaccountaddress returned, kept in memory
 	// only.  It is valid while haveCurrent and unused, and
 	// NewExternalAddress and a SyncLastReturnedAddress reaching it clear it.
@@ -468,6 +487,82 @@ type addressBuffer struct {
 // unused, and false otherwise.
 func (b *addressBuffer) currentChild() (uint32, bool) {
 	return b.current, b.haveCurrent && b.current+1 > b.lastUsed+1
+}
+
+// toWatch returns the range to load into the filter of n so that it watches the
+// addresses up to the gap limit past the last returned one, which is the child
+// lastReturned in the database.  Children in b.watched are left out, unless the
+// filter is loaded anew.  A nonzero watchLast limits how many children before
+// lastReturned are watched, except for those a request may still return.  The
+// range may end before its first child when nothing is left to load.
+func (b *addressBuffer) toWatch(n NetworkBackend, anew bool, lastReturned, gapLimit, watchLast uint32) watchedRange {
+	if anew {
+		b.watched = watchedRange{reloads: b.watched.reloads + 1}
+	}
+	returnedEnd := lastReturned + 1 // zero when none was returned
+	r := watchedRange{network: n, reloads: b.watched.reloads}
+	if watchLast != 0 && returnedEnd != 0 && lastReturned > watchLast {
+		r.first = min(lastReturned-watchLast, b.lastUsed+1)
+	}
+	if sameBackend(b.watched.network, n) && b.watched.first <= r.first {
+		r.first = max(r.first, b.watched.end)
+	}
+	// A filter which is loaded anew must also watch the addresses returned
+	// before the cursor wrapped around.
+	r.end = min(max(returnedEnd, b.returnedEnd)+gapLimit, hdkeychain.HardenedKeyStart)
+	return r
+}
+
+// setWatched records that r is loaded.  It must be called only after the load
+// has succeeded.  A load which began before the filter was loaded anew does not
+// count, since its addresses may be cleared.
+func (b *addressBuffer) setWatched(r watchedRange) {
+	switch w := &b.watched; {
+	case r.reloads != w.reloads:
+	case sameBackend(r.network, w.network) && r.first <= w.end && w.first <= r.end:
+		w.first, w.end = min(w.first, r.first), max(w.end, r.end)
+	default:
+		*w = r
+	}
+}
+
+// unwatchedError is returned instead of an address past the gap limit which the
+// network backend does not watch yet.  See retryUnwatched.
+type unwatchedError struct {
+	alb   *addressBuffer
+	batch watchedRange // to load, up to a gap limit past the address
+}
+
+func (*unwatchedError) Error() string {
+	return "address is not loaded into the transaction filter"
+}
+
+// retryUnwatched calls f until it returns something else than an
+// unwatchedError, and loads the batch of addresses of that error in between.
+// The network backend may not answer for long, so f must have ended its database
+// transactions, and retryUnwatched must not be called inside of any, or with the
+// address buffers mutex locked.
+func (w *Wallet) retryUnwatched(ctx context.Context, f func() error) error {
+	for {
+		err := f()
+		var unwatched *unwatchedError
+		if !errors.As(err, &unwatched) {
+			return err
+		}
+		batch := unwatched.batch
+		addrs, err := deriveChildAddresses(unwatched.alb.branchXpub, batch.first,
+			batch.end-batch.first, w.chainParams)
+		if err != nil {
+			return err
+		}
+		err = batch.network.LoadTxFilter(ctx, false, addrs, nil)
+		if err != nil {
+			return err
+		}
+		w.addressBuffersMu.Lock()
+		unwatched.alb.setWatched(batch)
+		w.addressBuffersMu.Unlock()
+	}
 }
 
 type bip0044AccountData struct {
@@ -522,6 +617,9 @@ func (s accountBranchChildUpdates) UpdateDB(ctx context.Context, w *Wallet, mayb
 // that is nil too, in a write transaction opened by nextAddress, which must not
 // be called inside of any database transaction in this case.
 //
+// With updates or maybeDBTX, a request which ignores the gap limit may return an
+// unwatchedError, and the caller must use retryUnwatched.
+//
 // A database transaction must be opened before the address buffers mutex is
 // acquired, and committed after it is released.  A commit may wait for every
 // open read transaction to end, and the mutex is acquired inside of both read
@@ -537,11 +635,13 @@ func (w *Wallet) nextAddress(ctx context.Context, op errors.Op,
 	}
 	if updates == nil && maybeDBTX == nil {
 		var addr stdaddr.Address
-		err := walletdb.Update(ctx, w.db, func(dbtx walletdb.ReadWriteTx) error {
-			var err error
-			addr, err = w.nextAddress(ctx, op, nil, dbtx, accountName,
-				account, branch, callOpts...)
-			return err
+		err := w.retryUnwatched(ctx, func() error {
+			return walletdb.Update(ctx, w.db, func(dbtx walletdb.ReadWriteTx) error {
+				var err error
+				addr, err = w.nextAddress(ctx, op, nil, dbtx, accountName,
+					account, branch, callOpts...)
+				return err
+			})
 		})
 		if err != nil {
 			return nil, errors.E(op, err)
@@ -587,22 +687,35 @@ func (w *Wallet) nextAddress(ctx context.Context, op errors.Op,
 				// connected to a consensus RPC server.  Watch addresses in
 				// batches of the gap limit at a time to avoid introducing many
 				// RPCs from repeated new address calls.
-				if alb.cursor%w.gapLimit != 0 {
-					break
-				}
 				n, err := w.NetworkBackend()
 				if err != nil {
 					break
 				}
-				addrs, err := deriveChildAddresses(alb.branchXpub,
-					alb.lastUsed+1+alb.cursor, w.gapLimit, w.chainParams)
-				if err != nil {
-					return nil, errors.E(op, err)
+				if _, ok := n.(OfflineNetworkBackend); ok {
+					break
 				}
-				err = n.LoadTxFilter(ctx, false, addrs, nil)
-				if err != nil {
-					return nil, err
+				next := alb.lastUsed + 1 + alb.cursor
+				if next >= hdkeychain.HardenedKeyStart {
+					break
 				}
+				// A gap limit of addresses after this one must be watched
+				// too, the same as after a block or a load of all filters.
+				// They are the next ones which requests return, and
+				// CurrentAddress returns the first of them.
+				ahead := max(w.gapLimit, 1)
+				batch := watchedRange{
+					network: n,
+					reloads: alb.watched.reloads,
+					first:   next,
+					end:     min(next+2*ahead+1, hdkeychain.HardenedKeyStart),
+				}
+				if sameBackend(alb.watched.network, n) && alb.watched.first <= next {
+					if min(next+ahead, hdkeychain.HardenedKeyStart-1) < alb.watched.end {
+						break
+					}
+					batch.first = max(next, alb.watched.end)
+				}
+				return nil, &unwatchedError{alb, batch}
 
 			case gapPolicyWrap:
 				alb.cursor = 0
@@ -638,6 +751,7 @@ func (w *Wallet) nextAddress(ctx context.Context, op errors.Op,
 			}
 		}
 		alb.cursor++
+		alb.returnedEnd = max(alb.returnedEnd, childIndex+1)
 		addr := &xpubAddress{
 			AddressPubKeyHashEcdsaSecp256k1V0: apkh,
 			xpub:                              ad.xpub,
@@ -747,15 +861,32 @@ func (w *Wallet) markUsedAddress(op errors.Op, dbtx walletdb.ReadWriteTx, addr u
 // NewExternalAddress returns an external address.
 func (w *Wallet) NewExternalAddress(ctx context.Context, account uint32, callOpts ...NextAddressCallOption) (stdaddr.Address, error) {
 	const op errors.Op = "wallet.NewExternalAddress"
+	var addr stdaddr.Address
+	err := w.retryUnwatched(ctx, func() (err error) {
+		addr, err = w.newExternalAddress(ctx, op, account, callOpts...)
+		return err
+	})
+	if err != nil {
+		return nil, errors.E(op, err)
+	}
+	return addr, nil
+}
 
+// newExternalAddress may return an unwatchedError, so the caller must use
+// retryUnwatched.
+func (w *Wallet) newExternalAddress(ctx context.Context, op errors.Op, account uint32, callOpts ...NextAddressCallOption) (stdaddr.Address, error) {
 	// Imported voting accounts must not be used for normal transactions.
 	if err := w.notVotingAcct(ctx, op, nil, account); err != nil {
 		return nil, err
 	}
 
 	accountName, _ := w.AccountName(ctx, account)
-	addr, err := w.nextAddress(ctx, op, nil, nil,
-		accountName, account, udb.ExternalBranch, callOpts...)
+	var addr stdaddr.Address
+	err := walletdb.Update(ctx, w.db, func(dbtx walletdb.ReadWriteTx) (err error) {
+		addr, err = w.nextAddress(ctx, op, nil, dbtx,
+			accountName, account, udb.ExternalBranch, callOpts...)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -867,6 +998,7 @@ func (w *Wallet) SyncLastReturnedAddress(ctx context.Context, account, branch, c
 	const op errors.Op = "wallet.SyncLastReturnedAddress"
 
 	var (
+		alb        *addressBuffer
 		branchXpub *hdkeychain.ExtendedKey
 		lastUsed   uint32
 	)
@@ -884,7 +1016,6 @@ func (w *Wallet) SyncLastReturnedAddress(ctx context.Context, account, branch, c
 		if !ok {
 			return errors.E(op, errors.NotExist, errors.Errorf("account %v", account))
 		}
-		var alb *addressBuffer
 		switch branch {
 		case udb.ExternalBranch:
 			alb = &acctData.albExternal
@@ -930,15 +1061,23 @@ func (w *Wallet) SyncLastReturnedAddress(ctx context.Context, account, branch, c
 		return err
 	}
 
+	// The load begins after this, so no reload counted here can clear it.
+	w.addressBuffersMu.Lock()
+	reloads := alb.watched.reloads
+	w.addressBuffersMu.Unlock()
 	if n, err := w.NetworkBackend(); err == nil {
 		lastWatched := lastUsed + w.gapLimit
-		if child <= lastWatched {
+		if _, ok := n.(OfflineNetworkBackend); ok || child <= lastWatched {
 			// No need to derive anything more.
 			return nil
 		}
-		additionalAddrs := child - lastWatched
-		addrs, err := deriveChildAddresses(branchXpub, lastUsed+1+w.gapLimit,
-			additionalAddrs, w.chainParams)
+		// CurrentAddress returns the address after child.
+		if child < hdkeychain.HardenedKeyStart-1 {
+			child++
+		}
+		synced := watchedRange{n, reloads, lastWatched + 1, child + 1}
+		addrs, err := deriveChildAddresses(branchXpub, synced.first,
+			synced.end-synced.first, w.chainParams)
 		if err != nil {
 			return errors.E(op, err)
 		}
@@ -946,6 +1085,9 @@ func (w *Wallet) SyncLastReturnedAddress(ctx context.Context, account, branch, c
 		if err != nil {
 			return errors.E(op, err)
 		}
+		w.addressBuffersMu.Lock()
+		alb.setWatched(synced)
+		w.addressBuffersMu.Unlock()
 	}
 
 	return nil
