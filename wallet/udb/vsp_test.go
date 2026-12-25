@@ -6,9 +6,11 @@ package udb
 
 import (
 	"bytes"
+	"reflect"
 	"testing"
 
 	"github.com/monetarium/monetarium-node/chaincfg/chainhash"
+	"github.com/monetarium/monetarium-node/wire"
 )
 
 func TestVSPSerializeVSPHost(t *testing.T) {
@@ -166,6 +168,32 @@ func TestVSPSerializeVSPTicket(t *testing.T) {
 		if len(after.PubKey) != 0 {
 			t.Fatalf("test %d: expected empty pubkey but had value %q",
 				i, after.PubKey)
+		}
+	}
+}
+
+func TestVSPSerializeVSPTicketFeeTxs(t *testing.T) {
+	t.Parallel()
+
+	const oldSize = hashSize + 4 + 4 // of a record of an earlier version
+	coin := wire.OutPoint{Hash: chainhash.Hash{2}, Index: 3, Tree: 1}
+	for _, test := range []struct {
+		name string
+		data VSPTicket
+		size int
+	}{
+		{name: "no fee coin", size: oldSize},
+		{name: "fee coin", data: VSPTicket{FeeCoin: coin}, size: oldSize + feeCoinSize},
+		{name: "fee txs", data: VSPTicket{FeeCoin: coin, FeeTxs: []chainhash.Hash{{4}, {5}}},
+			size: oldSize + feeCoinSize + 2*hashSize},
+	} {
+		test.data.FeeHash, test.data.FeeTxStatus, test.data.VSPHostID = chainhash.Hash{1}, 2, 7
+		b := serializeVSPTicket(&test.data)
+		if len(b) != test.size {
+			t.Errorf("%s: %d bytes, want %d", test.name, len(b), test.size)
+		}
+		if got := deserializeVSPTicket(b); !reflect.DeepEqual(*got, test.data) {
+			t.Errorf("%s: got %+v, want %+v", test.name, *got, test.data)
 		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/monetarium/monetarium-wallet/errors"
 	"github.com/monetarium/monetarium-wallet/wallet/walletdb"
 	"github.com/monetarium/monetarium-node/chaincfg/chainhash"
+	"github.com/monetarium/monetarium-node/wire"
 )
 
 var (
@@ -19,6 +20,9 @@ var (
 )
 
 const hashSize = 32
+
+// feeCoinSize is the size of a serialized fee coin: hash, index and tree.
+const feeCoinSize = hashSize + 4 + 1
 
 // FeeStatus represents the current fee status of a ticket.
 type FeeStatus int
@@ -43,6 +47,13 @@ type VSPTicket struct {
 	VSPHostID   uint32
 	Host        string
 	PubKey      []byte
+
+	// FeeCoin is the output that the last fee tx made for the ticket spends
+	// first, as do those it replaced.  Its hash is zero if none is recorded.
+	FeeCoin wire.OutPoint
+	// FeeTxs are the hashes of all fee txs made for the ticket.  They are
+	// stored only with a FeeCoin.
+	FeeTxs []chainhash.Hash
 }
 
 // SetVSPTicket sets a VSPTicket record into the db.
@@ -83,10 +94,14 @@ func SetVSPTicket(dbtx walletdb.ReadWriteTx, ticketHash *chainhash.Hash, record 
 
 	record.VSPHostID = pubkey.ID
 
-	bucket := dbtx.ReadWriteBucket(vspBucketKey)
-	serializedRecord := serializeVSPTicket(record)
+	return UpdateVSPTicket(dbtx, ticketHash, record)
+}
 
-	return bucket.Put(ticketHash[:], serializedRecord)
+// UpdateVSPTicket writes a record that GetVSPTicket returned and that still has
+// the same VSP.  Unlike SetVSPTicket it can write one without a host.
+func UpdateVSPTicket(dbtx walletdb.ReadWriteTx, ticketHash *chainhash.Hash, record *VSPTicket) error {
+	bucket := dbtx.ReadWriteBucket(vspBucketKey)
+	return bucket.Put(ticketHash[:], serializeVSPTicket(record))
 }
 
 // GetVSPTicket gets a specific ticket by its hash.
@@ -163,6 +178,16 @@ func deserializeVSPTicket(serializedTicket []byte) *VSPTicket {
 	vspTicket.FeeTxStatus = byteOrder.Uint32(serializedTicket[curPos : curPos+4])
 	curPos += 4
 	vspTicket.VSPHostID = byteOrder.Uint32(serializedTicket[curPos : curPos+4])
+	curPos += 4
+	// Records written by earlier versions end here.
+	if coin := serializedTicket[curPos:]; len(coin) >= feeCoinSize {
+		copy(vspTicket.FeeCoin.Hash[:], coin)
+		vspTicket.FeeCoin.Index = byteOrder.Uint32(coin[hashSize:])
+		vspTicket.FeeCoin.Tree = int8(coin[hashSize+4])
+		for b := coin[feeCoinSize:]; len(b) >= hashSize; b = b[hashSize:] {
+			vspTicket.FeeTxs = append(vspTicket.FeeTxs, chainhash.Hash(b[:hashSize]))
+		}
+	}
 
 	return vspTicket
 }
@@ -170,7 +195,7 @@ func deserializeVSPTicket(serializedTicket []byte) *VSPTicket {
 // serializeVSPTicket returns the serialization of a single stake pool
 // user ticket.
 func serializeVSPTicket(record *VSPTicket) []byte {
-	// ticket hash size + fee processment status + host ID
+	// fee hash size + fee processment status + host ID
 	buf := make([]byte, hashSize+4+4)
 	curPos := 0
 	// Write the fee hash.
@@ -181,6 +206,16 @@ func serializeVSPTicket(record *VSPTicket) []byte {
 	curPos += 4
 	// Write the VSP Host db ID
 	byteOrder.PutUint32(buf[curPos:curPos+4], record.VSPHostID)
+
+	// Write the fee coin and txs.  Earlier versions ignore them.
+	if record.FeeCoin.Hash != (chainhash.Hash{}) {
+		buf = append(buf, record.FeeCoin.Hash[:]...)
+		buf = byteOrder.AppendUint32(buf, record.FeeCoin.Index)
+		buf = append(buf, byte(record.FeeCoin.Tree))
+		for i := range record.FeeTxs {
+			buf = append(buf, record.FeeTxs[i][:]...)
+		}
+	}
 
 	return buf
 }
