@@ -526,14 +526,15 @@ func TestVSPFailedReplacementKeepsFeeTx(t *testing.T) {
 }
 
 // beforeWriteDB runs f once, between the last read of a new fee tx's making and
-// the write that adds it.
+// the write that adds it, or that records an earlier one used again.
 type beforeWriteDB struct {
 	walletdb.DB
 	f func()
 }
 
 func (d *beforeWriteDB) BeginReadWriteTx() (walletdb.ReadWriteTx, error) {
-	if f := d.f; f != nil && inCallers(".SetPublished") && inCallers(".createVspPayment") {
+	if f := d.f; f != nil && inCallers(".newFeeTx") &&
+		inCallers(".SetPublished") == inCallers(".createVspPayment") {
 		d.f = nil
 		f()
 	}

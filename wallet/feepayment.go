@@ -548,7 +548,18 @@ func (fp *vspFeePayment) newFeeTx(tx *wire.MsgTx) error {
 	if prev != nil {
 		again := paidTo(&prev.MsgTx, feeAddr) >= fee
 		if again || settled {
-			err := fp.ticket.UpdateFeePaid(ctx, prev.Hash, fp.client.URL, fp.client.PubKey)
+			err := walletdb.Update(ctx, w.db, func(dbtx walletdb.ReadWriteTx) error {
+				// Another client may have paid another VSP meanwhile.
+				if fp.ticket.feeDone(dbtx, fp.client.URL) {
+					return errStopped
+				}
+				return fp.ticket.putFee(dbtx, udb.VSPFeeProcessPaid, prev.Hash, fp.client.URL, fp.client.PubKey)
+			})
+			if errors.Is(err, errStopped) {
+				if err := fp.removedExpiredOrSpent("reconcile payment", fp.reconcilePayment); err != nil {
+					return err
+				}
+			}
 			if err != nil {
 				return err
 			}

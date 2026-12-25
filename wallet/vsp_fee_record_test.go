@@ -214,7 +214,7 @@ func TestVSPFeeTxGoneFromJob(t *testing.T) {
 // TestVSPFeePaidElsewhereDuringAttempt checks a fee that is paid to another VSP
 // during an attempt: it stays recorded there, and the job ends.
 func TestVSPFeePaidElsewhereDuringAttempt(t *testing.T) {
-	for _, at := range []string{"feeaddress", "payfee", "write"} {
+	for _, at := range []string{"feeaddress", "payfee", "write", "reuse"} {
 		for _, process := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, Process %v", at, process), func(t *testing.T) {
 				t.Parallel()
@@ -236,13 +236,18 @@ func TestVSPFeePaidElsewhereDuringAttempt(t *testing.T) {
 						t.Error(err)
 					}
 				}
-				f.vsp.set(func() { f.vsp.status, f.vsp.expired, f.vsp.next = "error", true, 12e6 })
+				f.vsp.set(func() {
+					f.vsp.status = "error"
+					if at != "reuse" { // the fee tx still pays the quote
+						f.vsp.expired, f.vsp.next = true, 12e6
+					}
+				})
 				switch at {
 				case "feeaddress":
 					f.vsp.onQuote = pay
 				case "payfee":
 					f.vsp.onPayFee = func(*wire.MsgTx) { pay() }
-				case "write":
+				case "write", "reuse":
 					d := &beforeWriteDB{DB: f.w.db}
 					f.vsp.onQuote = func() { d.f = pay }
 					f.w.db = d
@@ -261,6 +266,9 @@ func TestVSPFeePaidElsewhereDuringAttempt(t *testing.T) {
 				}
 				if !paid || !errors.Is(err, errStopped) {
 					t.Fatalf("paid elsewhere %v; want errStopped, got %v", paid, err)
+				}
+				if n := len(f.vsp.sent); at != "payfee" && n != 0 {
+					t.Errorf("this VSP was sent %d fee txs", n)
 				}
 				if testJob(f.c, f.ticket) != nil {
 					t.Error("the job is still listed")
@@ -1820,8 +1828,9 @@ func (d *startedDB) BeginReadWriteTx() (walletdb.ReadWriteTx, error) {
 	return d.DB.BeginReadWriteTx()
 }
 
-// TestVSPFeeStartedAfterPaid checks that only an errored fee stays as it is when an
-// attempt starts: one recorded as paid just before becomes started.
+// TestVSPFeeStartedAfterPaid checks that an errored fee stays as it is when an
+// attempt starts, but one recorded just before as paid to the same VSP becomes
+// started.
 func TestVSPFeeStartedAfterPaid(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
