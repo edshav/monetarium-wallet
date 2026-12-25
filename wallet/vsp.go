@@ -5,9 +5,12 @@
 package wallet
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -121,6 +124,31 @@ type VSPClientConfig struct {
 // would otherwise block every later attempt for that ticket.
 var vspRequestTimeout = 30 * time.Second
 
+// maxVSPReply bounds the part of a VSP's reply that is read.  The VSP repeats the
+// request in it, with a ticket and its parent tx in hex.
+const maxVSPReply = 4 << 20
+
+// vspTransport refuses a JSON null as the VSP's answer and cuts replies at
+// maxVSPReply.
+type vspTransport struct{ *http.Transport }
+
+func (t vspTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.Transport.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxVSPReply))
+	if err != nil {
+		return nil, err
+	}
+	if string(bytes.TrimSpace(body)) == "null" {
+		return nil, errors.New("null reply from the VSP")
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	return resp, nil
+}
+
 func (w *Wallet) NewVSPClient(cfg VSPClientConfig, log slog.Logger, dialer DialFunc) (*VSPClient, error) {
 	if cfg.URL == "" {
 		return nil, errors.New("vsp url can not be null")
@@ -138,6 +166,9 @@ func (w *Wallet) NewVSPClient(cfg VSPClientConfig, log slog.Logger, dialer DialF
 	if err != nil {
 		return nil, err
 	}
+	if len(pubKey) != ed25519.PublicKeySize {
+		return nil, errors.Errorf("vsp pubkey is %d bytes, not %d", len(pubKey), ed25519.PublicKeySize)
+	}
 
 	client := &vspd.Client{
 		URL:    u.String(),
@@ -145,9 +176,9 @@ func (w *Wallet) NewVSPClient(cfg VSPClientConfig, log slog.Logger, dialer DialF
 		Sign:   vspSignAdapter(w),
 		Log:    log,
 	}
-	client.Transport = &http.Transport{
+	client.Transport = vspTransport{&http.Transport{
 		DialContext: dialer,
-	}
+	}}
 	client.Timeout = vspRequestTimeout
 
 	v := &VSPClient{

@@ -812,3 +812,82 @@ func TestVSPSetVoteChoiceTreasuryPolicy(t *testing.T) {
 		})
 	}
 }
+
+// TestVSPNullReply checks that a signed null reply to each kind of request is
+// an error.
+func TestVSPNullReply(t *testing.T) {
+	ctx := context.Background()
+	c := testVSPClient(ctx, t, func(string, []byte) (int, any) {
+		return http.StatusOK, nil
+	})
+	paid := testVSPTicket(ctx, t, c, 1)
+	for name, request := range map[string]func() error{
+		"vspinfo":        func() error { _, err := c.FeePercentage(ctx); return err },
+		"ticketstatus":   func() error { _, err := c.status(ctx, paid); return err },
+		"setvotechoices": func() error { return c.setVoteChoices(ctx, paid, nil, nil, nil) },
+		"feeaddress":     func() error { return (&vspFeePayment{client: c, ctx: ctx, ticket: paid}).receiveFeeAddress() },
+		"payfee": func() error {
+			fee := signedFeeTx(0xcc)
+			insertUnmined(ctx, t, c.wallet, fee, true)
+			return (&vspFeePayment{client: c, ctx: ctx, ticket: paid, feeTx: fee}).sendFeeTx()
+		},
+	} {
+		if err := request(); err == nil || !strings.Contains(err.Error(), "null reply") {
+			t.Errorf("%s: want a null reply error, got %v", name, err)
+		}
+	}
+}
+
+// TestVSPNullReplyWithSpace checks that white space around a null reply makes no
+// difference.
+func TestVSPNullReplyWithSpace(t *testing.T) {
+	ctx := context.Background()
+	cfg := basicWalletConfig
+	w, teardown := testWallet(ctx, t, &cfg, nil)
+	defer teardown()
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		reply := []byte(" null\n")
+		rw.Header().Set("VSP-Server-Signature", base64.StdEncoding.EncodeToString(ed25519.Sign(priv, reply)))
+		rw.Write(reply)
+	}))
+	defer srv.Close()
+	c, err := w.NewVSPClient(VSPClientConfig{URL: srv.URL,
+		PubKey: base64.StdEncoding.EncodeToString(pub)}, slog.Disabled, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.FeePercentage(ctx); err == nil || !strings.Contains(err.Error(), "null reply") {
+		t.Fatalf("want a null reply error, got %v", err)
+	}
+}
+
+// TestVSPReplyTooLong checks that a reply is read up to a limit.
+func TestVSPReplyTooLong(t *testing.T) {
+	ctx := context.Background()
+	c := testVSPClient(ctx, t, func(string, []byte) (int, any) {
+		return http.StatusOK, types.VspInfoResponse{Network: strings.Repeat("x", maxVSPReply)}
+	})
+	if _, err := c.FeePercentage(ctx); err == nil {
+		t.Fatal("want an error")
+	}
+}
+
+// TestVSPPubKeyLength checks that a VSP key that is not as long as an ed25519
+// public key is refused.
+func TestVSPPubKeyLength(t *testing.T) {
+	ctx := context.Background()
+	cfg := basicWalletConfig
+	w, teardown := testWallet(ctx, t, &cfg, nil)
+	defer teardown()
+	for _, n := range []int{1, 31, 32, 33} {
+		_, err := w.NewVSPClient(VSPClientConfig{URL: "https://vsp.example",
+			PubKey: base64.StdEncoding.EncodeToString(make([]byte, n))}, slog.Disabled, nil)
+		if ok := err == nil; ok != (n == ed25519.PublicKeySize) {
+			t.Errorf("key of %d bytes: %v", n, err)
+		}
+	}
+}
