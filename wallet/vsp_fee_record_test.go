@@ -214,7 +214,7 @@ func TestVSPFeeTxGoneFromJob(t *testing.T) {
 // TestVSPFeePaidElsewhereDuringAttempt checks a fee that is paid to another VSP
 // during an attempt: it stays recorded there, and the job ends.
 func TestVSPFeePaidElsewhereDuringAttempt(t *testing.T) {
-	for _, at := range []string{"feeaddress", "payfee", "write", "reuse"} {
+	for _, at := range []string{"feeaddress", "payfee", "write", "reuse", "settled"} {
 		for _, process := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, Process %v", at, process), func(t *testing.T) {
 				t.Parallel()
@@ -224,6 +224,11 @@ func TestVSPFeePaidElsewhereDuringAttempt(t *testing.T) {
 					f.clearRecord(ctx, t) // so that Process looks for a fee tx
 				} else if err := f.ticket.UpdateFeeErrored(ctx, f.c.URL, f.c.PubKey); err != nil {
 					t.Fatal(err)
+				}
+				if hash := f.old.TxHash(); at == "settled" { // it no longer pays the quote
+					if err := f.w.SetPublished(ctx, &hash, true); err != nil {
+						t.Fatal(err)
+					}
 				}
 				const host = "https://other.vsp.example"
 				paid := false
@@ -247,7 +252,7 @@ func TestVSPFeePaidElsewhereDuringAttempt(t *testing.T) {
 					f.vsp.onQuote = pay
 				case "payfee":
 					f.vsp.onPayFee = func(*wire.MsgTx) { pay() }
-				case "write", "reuse":
+				case "write", "reuse", "settled":
 					d := &beforeWriteDB{DB: f.w.db}
 					f.vsp.onQuote = func() { d.f = pay }
 					f.w.db = d
@@ -280,6 +285,26 @@ func TestVSPFeePaidElsewhereDuringAttempt(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestVSPFeeReusedIsRecorded checks that an earlier fee tx which the record does not
+// name is recorded as paid before it is sent again, so also if sending it fails.
+func TestVSPFeeReusedIsRecorded(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newRetryFixture(ctx, t)
+	f.clearRecord(ctx, t)
+	f.vsp.set(func() {
+		f.vsp.status = "error"
+		f.vsp.payFee = func() (int, any) { return apiError(types.ErrInternalError) }
+	})
+	if err := f.c.Process(ctx, f.ticket, nil); err == nil {
+		t.Fatal("want an error from payfee")
+	}
+	if got := f.lastSent(t).TxHash(); got != f.old.TxHash() {
+		t.Fatalf("sent %v, want the earlier fee tx", got)
+	}
+	f.check(ctx, t, f.old.TxHash(), udb.VSPFeeProcessPaid)
 }
 
 // TestVSPFeeSyncLostDuringAttempt checks that an attempt leaves the record
@@ -1828,9 +1853,8 @@ func (d *startedDB) BeginReadWriteTx() (walletdb.ReadWriteTx, error) {
 	return d.DB.BeginReadWriteTx()
 }
 
-// TestVSPFeeStartedAfterPaid checks that an errored fee stays as it is when an
-// attempt starts, but one recorded just before as paid to the same VSP becomes
-// started.
+// TestVSPFeeStartedAfterPaid checks that a fee recorded as paid to the same VSP
+// just before an attempt starts becomes started.
 func TestVSPFeeStartedAfterPaid(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
