@@ -283,9 +283,10 @@ func (v *VSPTicket) UpdateFeeErrored(ctx context.Context, host string, pubkey []
 }
 
 // putFee records the ticket's fee.  So that a fee is not paid twice, a confirmed
-// one stays confirmed.  An errored one stays errored until it is paid.  While the
-// wallet has the recorded fee tx, the record goes on naming it, not feeHash, and
-// one paid to another VSP does not become errored: the next payment starts from it.
+// one stays confirmed, and an attempt at one VSP that starts or fails does not
+// change one paid to another, whether or not the wallet has the fee tx.  An errored
+// one stays errored until it is paid.  While the wallet has the recorded fee tx,
+// the record goes on naming it, not feeHash: the next payment starts from it.
 func (v *VSPTicket) putFee(dbtx walletdb.ReadWriteTx, status udb.FeeStatus, feeHash chainhash.Hash,
 	host string, pubkey []byte) error {
 
@@ -303,10 +304,10 @@ func (v *VSPTicket) putFee(dbtx walletdb.ReadWriteTx, status udb.FeeStatus, feeH
 		if old.FeeTxStatus == uint32(udb.VSPFeeProcessConfirmed) && status != udb.VSPFeeProcessConfirmed {
 			return nil
 		}
+		if (status == udb.VSPFeeProcessStarted || status == udb.VSPFeeProcessErrored) && v.feeDone(dbtx, host) {
+			return nil
+		}
 		if v.wallet.txStore.ExistsTx(dbtx.ReadBucket(wtxmgrNamespaceKey), &old.FeeHash) {
-			if status == udb.VSPFeeProcessErrored && v.feeDone(dbtx, host) {
-				return nil
-			}
 			rec.FeeHash = old.FeeHash
 		}
 		// Or UnprocessedTickets no longer lists it if the attempt is cut off.

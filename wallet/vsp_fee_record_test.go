@@ -1042,33 +1042,111 @@ func TestVSPFeeCoinRecordedMeanwhile(t *testing.T) {
 	}
 }
 
-// TestVSPFeeClaimedElsewhere checks that a failed attempt is recorded even if the
-// record says meanwhile that another VSP has a fee tx, which the wallet does not
-// have: the next one pays.
-func TestVSPFeeClaimedElsewhere(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	f := newRetryFixture(ctx, t)
-	hash := f.old.TxHash()
-	if err := f.w.AbandonTransaction(ctx, &hash); err != nil {
-		t.Fatal(err)
+// TestVSPFeePaidElsewhereStays checks a fee that is paid to another VSP while an
+// attempt at this one starts or waits for its quote: it stays recorded there and is
+// not paid here too, whether or not the wallet has the fee tx.  Only a fee that this
+// VSP holds as well is recorded in its place.
+func TestVSPFeePaidElsewhereStays(t *testing.T) {
+	const host = "https://other.vsp.example"
+	there, here := chainhash.Hash{0xaa}, chainhash.Hash{0xbb}
+	for _, tc := range []struct {
+		name    string
+		started bool // paid just before the attempt is recorded as started
+		held    bool // the wallet has the fee tx paid there
+		closed  bool // this VSP gives no quote
+		holds   bool // this VSP has a fee tx too
+	}{
+		{name: "no quote", closed: true},
+		{name: "quote"},
+		{name: "this VSP holds a fee too", holds: true},
+		{name: "started", started: true},
+		{name: "started, fee tx in the wallet", started: true, held: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			f := newRetryFixture(ctx, t)
+			old, want := f.old.TxHash(), there
+			if tc.held {
+				want = old
+			}
+			paid := false
+			pay := func() {
+				paid = true
+				if tc.started && !tc.held {
+					if err := f.w.AbandonTransaction(ctx, &old); err != nil {
+						t.Error(err)
+					}
+				}
+				if err := f.ticket.UpdateFeePaid(ctx, want, host, f.c.PubKey); err != nil {
+					t.Error(err)
+				}
+			}
+			if tc.started {
+				if err := f.ticket.UpdateFeeErrored(ctx, f.c.URL, f.c.PubKey); err != nil {
+					t.Fatal(err)
+				}
+				f.w.db = &startedDB{DB: f.w.db, f: pay}
+			} else {
+				if err := f.w.AbandonTransaction(ctx, &old); err != nil {
+					t.Fatal(err)
+				}
+				f.clearRecord(ctx, t)
+				f.vsp.onQuote = func() {
+					f.vsp.onQuote = nil
+					pay()
+				}
+			}
+			f.vsp.set(func() {
+				f.vsp.status, f.vsp.closed = "error", tc.closed
+				if tc.holds {
+					f.vsp.status, f.vsp.feeHash = "received", here
+				}
+			})
+			recorded := func(hash chainhash.Hash, host string) {
+				t.Helper()
+				info, err := f.ticket.VSPTicketInfo(ctx)
+				if err != nil || info.FeeHash != hash || info.Host != host ||
+					udb.FeeStatus(info.FeeTxStatus) != udb.VSPFeeProcessPaid {
+					t.Fatalf("record %+v, %v; want %v paid to %v", info, err, hash, host)
+				}
+			}
+
+			err := f.c.Process(ctx, f.ticket, nil)
+			if !paid {
+				t.Fatalf("not paid elsewhere during the attempt: %v", err)
+			}
+			if tc.holds {
+				if err != nil {
+					t.Fatal(err)
+				}
+				recorded(here, f.c.URL)
+				return
+			}
+			if err == nil {
+				t.Fatal("want an error from the attempt")
+			}
+			recorded(want, host)
+			if len(f.vsp.sent) != 0 {
+				t.Fatalf("this VSP was sent %d fee txs", len(f.vsp.sent))
+			}
+
+			// Neither the job's next attempt nor another call pays here.
+			f.vsp.set(func() { f.vsp.closed = false })
+			if fp := testJob(f.c, f.ticket); fp != nil {
+				if err := testRunScheduled(t, fp); !errors.Is(err, errStopped) {
+					t.Fatalf("scheduled attempt: want errStopped, got %v", err)
+				}
+			}
+			if err := f.c.Process(ctx, f.ticket, nil); !errors.Is(err, errOtherVSP) {
+				t.Fatalf("want errOtherVSP, got %v", err)
+			}
+			if len(f.vsp.sent) != 0 {
+				t.Fatalf("this VSP was sent %d fee txs", len(f.vsp.sent))
+			}
+			recorded(want, host)
+		})
 	}
-	f.clearRecord(ctx, t)
-	f.vsp.set(func() { f.vsp.closed = true })
-	f.vsp.onQuote = func() {
-		f.vsp.onQuote = nil
-		if err := f.ticket.UpdateFeePaid(ctx, chainhash.Hash{0xaa}, "https://other.vsp.example", f.c.PubKey); err != nil {
-			t.Error(err)
-		}
-	}
-	if err := f.c.Process(ctx, f.ticket, nil); err == nil {
-		t.Fatal("want an error from the closed VSP")
-	}
-	f.vsp.set(func() { f.vsp.closed = false })
-	if err := f.c.Process(ctx, f.ticket, nil); err != nil {
-		t.Fatal(err)
-	}
-	f.check(ctx, t, f.lastSent(t).TxHash(), udb.VSPFeeProcessPaid)
 }
 
 // TestVSPFeeCoinSelectedOnce checks a fee tx that needs more than the coin it must
