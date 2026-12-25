@@ -86,9 +86,8 @@ func TestVSPPurchaseTicketsFeeInputs(t *testing.T) {
 		// The first fee fails with errors.Locked, which must not become
 		// the stopped purchase's kind.
 		{name: "second ticket not published, wallet locked", lockAtPublish: true, feeFails: true, stop: "publish"},
-		// The fee tx is kept for the job's retry: it spends the reserved
-		// input, and nothing is paid.
-		{name: "ticket pruned during catch-up", catchUp: true, feeFails: true, wantSpent: true, tickets: 1},
+		// The job's retry makes the fee tx, and nothing is paid.
+		{name: "ticket pruned during catch-up", catchUp: true, feeFails: true, tickets: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())

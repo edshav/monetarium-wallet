@@ -16,6 +16,7 @@ import (
 
 	"github.com/monetarium/monetarium-wallet/errors"
 	"github.com/monetarium/monetarium-wallet/wallet/udb"
+	"github.com/monetarium/monetarium-wallet/wallet/walletdb"
 	"github.com/monetarium/monetarium-node/chaincfg/chainhash"
 	"github.com/monetarium/monetarium-node/dcrutil"
 	"github.com/monetarium/monetarium-node/txscript/stdaddr"
@@ -187,7 +188,11 @@ func (c *VSPClient) ProcessUnprocessedTickets(ctx context.Context, tickets []*VS
 		go func(t *VSPTicket) {
 			defer wg.Done()
 			err := c.Process(ctx, t, nil)
-			if err != nil && !errors.Is(err, errStopped) && !errors.Is(err, errCatchingUp) {
+			switch {
+			case err == nil, errors.Is(err, errStopped), errors.Is(err, errCatchingUp):
+			case errors.Is(err, errOtherVSP):
+				c.log.Warnf("Ticket %v: %v", t, err)
+			default:
 				c.log.Error(err)
 			}
 		}(ticket)
@@ -198,8 +203,8 @@ func (c *VSPClient) ProcessUnprocessedTickets(ctx context.Context, tickets []*VS
 
 // ProcessManagedTickets adds the provided tickets to the client and resumes
 // their fee payment process. Noop if a given ticket is already added, or if the
-// ticket is not registered with the VSP. This is used to recover VSP tracking
-// after seed restores.
+// ticket is not registered with the VSP, or recorded at another one. This is
+// used to recover VSP tracking after seed restores.
 func (c *VSPClient) ProcessManagedTickets(ctx context.Context, tickets []*VSPTicket) error {
 	var errs []error
 	for _, ticket := range tickets {
@@ -212,41 +217,42 @@ func (c *VSPClient) ProcessManagedTickets(ctx context.Context, tickets []*VSPTic
 			continue
 		}
 
+		// A ticket recorded at another VSP is not this one's to say
+		// anything about.  As in Process, a record without a host is
+		// this VSP's.
+		info, err := ticket.VSPTicketInfo(ctx)
+		if err == nil && info.Host != "" && !SameVSPHost(info.Host, c.Client.URL) {
+			continue
+		}
+		sentHere := err == nil && info.Host != "" && info.FeeHash != (chainhash.Hash{})
+		// The fee tx the wallet recorded for the ticket, if it holds it.
+		var ownHash chainhash.Hash
+		if err == nil && c.wallet.holdsTx(ctx, &info.FeeHash) {
+			ownHash = info.FeeHash
+		}
+
 		// Make ticketstatus api call and only continue if ticket is
 		// found managed by this vsp.  The rest is the same codepath as
 		// for processing a new ticket.
 		status, err := c.status(ctx, ticket)
-		if err != nil {
-			if errors.Is(err, errors.Locked) {
-				return errors.Join(append(errs, err)...)
-			}
+		if err != nil && errors.Is(err, errors.Locked) {
+			return errors.Join(append(errs, err)...)
+		}
+		var apiErr types.ErrorResponse
+		unknown := errors.As(err, &apiErr) && apiErr.Code == types.ErrUnknownTicket
+		if err != nil && !unknown {
 			continue
-		}
-
-		// The fee tx the wallet recorded for the ticket, which recording
-		// the VSP's hash below would leave unreferenced.  Only this VSP's
-		// answer shows it does not hold that tx: one sent to another VSP
-		// is kept.  As in Process, a record without a host is this VSP's.
-		var ownHash chainhash.Hash
-		if info, err := ticket.VSPTicketInfo(ctx); err == nil &&
-			(info.Host == "" || SameVSPHost(info.Host, c.Client.URL)) {
-			ownHash = info.FeeHash
-		}
-		// abandonOwn abandons it once the VSP's fee hash is recorded, for a
-		// fee the VSP holds: received, broadcast or confirmed.  A fee
-		// payment job started meanwhile may hold it, but the VSP refuses
-		// it while it holds its own, and the wallet never broadcasts an
-		// unpublished fee tx itself.  A VSP whose fee errored would take
-		// it again.
-		abandonOwn := func(vspHash chainhash.Hash) {
-			if vspHash != (chainhash.Hash{}) && ownHash != vspHash {
-				c.abandonFeeTx(ctx, ticket, ownHash)
-			}
 		}
 
 		// Errors below are per ticket: collect them and keep going, or
 		// every later ticket would be skipped.
-		if status.FeeTxStatus == "confirmed" {
+		switch {
+		case unknown:
+			// Only a ticket this VSP was sent a fee for, and lost.
+			if sentHere {
+				_ = c.feePayment(ctx, ticket, true)
+			}
+		case status.FeeTxStatus == "confirmed":
 			feeHash, err := chainhash.NewHashFromStr(status.FeeTxHash)
 			if err != nil {
 				errs = append(errs, errors.Errorf("ticket %v: bad fee hash %q: %v", hash, status.FeeTxHash, err))
@@ -257,9 +263,11 @@ func (c *VSPClient) ProcessManagedTickets(ctx context.Context, tickets []*VSPTic
 				errs = append(errs, errors.Errorf("ticket %v: record confirmed fee: %w", hash, err))
 				continue
 			}
-			abandonOwn(*feeHash)
-			continue
-		} else if status.FeeTxHash != "" {
+		case ownHash != (chainhash.Hash{}):
+			// The payment goes on from the wallet's fee tx, whichever
+			// one the VSP names.
+			_ = c.feePayment(ctx, ticket, true)
+		case status.FeeTxHash != "":
 			feeHash, err := chainhash.NewHashFromStr(status.FeeTxHash)
 			if err != nil {
 				errs = append(errs, errors.Errorf("ticket %v: bad fee hash %q: %v", hash, status.FeeTxHash, err))
@@ -270,15 +278,11 @@ func (c *VSPClient) ProcessManagedTickets(ctx context.Context, tickets []*VSPTic
 				errs = append(errs, errors.Errorf("ticket %v: record paid fee: %w", hash, err))
 				continue
 			}
-			if status.FeeTxStatus == "received" || status.FeeTxStatus == "broadcast" {
-				abandonOwn(*feeHash)
-			}
 			_ = c.feePayment(ctx, ticket, true)
-		} else {
+		default:
 			// Fee hasn't been paid at the provided VSP, so this should do that if needed.
 			_ = c.feePayment(ctx, ticket, false)
 		}
-
 	}
 
 	return errors.Join(errs...)
@@ -294,11 +298,12 @@ func (c *VSPClient) ProcessManagedTickets(ctx context.Context, tickets []*VSPTic
 // hash is associated with the ticket.  If getting the fee address or making the
 // fee tx fails, the caller should unlock the inputs of feeTx, and the fee
 // payment does not keep it.  If only submitting it fails, the wallet keeps the
-// fee tx and the fee payment retries it.  If the VSP already holds a fee tx for
-// the ticket, that one is recorded and confirmed, and feeTx is left unused.  If
-// the ticket is missing while the wallet catches up, Process returns
-// errCatchingUp: the fee payment keeps any fee tx and the record, and retries
-// once the rescan is done.
+// fee tx and the fee payment retries it.  feeTx is not always updated to a fee
+// tx that replaces it after a refusal.  If the VSP already holds a fee tx for the
+// ticket, that one is confirmed, and recorded unless the record names one the
+// wallet has, and feeTx is left unused.  If the ticket is missing while the
+// wallet catches up, Process returns errCatchingUp: the fee payment keeps any fee
+// tx and the record, and retries once the rescan is done.
 func (c *VSPClient) Process(ctx context.Context, ticket *VSPTicket, feeTx *wire.MsgTx) error {
 	vspTicket, err := ticket.VSPTicketInfo(ctx)
 	if err != nil && !errors.Is(err, errors.NotExist) {
@@ -313,6 +318,22 @@ func (c *VSPClient) Process(ctx context.Context, ticket *VSPTicket, feeTx *wire.
 	case udb.VSPFeeProcessStarted, udb.VSPFeeProcessErrored:
 		// If VSPTicket has been started or errored then attempt to create a new fee
 		// transaction, submit it then confirm.
+		if vspTicket != nil && len(vspTicket.Host) > 0 && !SameVSPHost(vspTicket.Host, c.Client.URL) {
+			// One made for another VSP may still be replaced by one
+			// for this VSP, unless the network may have it.
+			var settled bool
+			err := walletdb.View(ctx, c.wallet.db, func(dbtx walletdb.ReadTx) error {
+				var err error
+				_, settled, err = ticket.earlierFeeTx(ctx, dbtx, nil)
+				return err
+			})
+			if err != nil && !errors.Is(err, errors.NotExist) {
+				return err
+			}
+			if settled {
+				return errOtherVSP
+			}
+		}
 		fp := c.feePayment(ctx, ticket, false)
 		if fp == nil {
 			err := ticket.UpdateFeeErrored(ctx, c.Client.URL, c.Client.PubKey)
@@ -335,6 +356,7 @@ func (c *VSPClient) Process(ctx context.Context, ticket *VSPTicket, feeTx *wire.
 			return c.Process(ctx, ticket, feeTx)
 		}
 		defer fp.procMu.Unlock()
+		fp.forgetReplacedFeeTx()
 		fp.mu.Lock()
 		if fp.feeTx == nil {
 			fp.feeTx = feeTx
@@ -370,12 +392,22 @@ func (c *VSPClient) Process(ctx context.Context, ticket *VSPTicket, feeTx *wire.
 			}
 			return feeErr
 		}
-		return fp.submitPayment()
+		err = fp.submitPayment()
+		if isFeeAlreadyReceived(err) {
+			return fp.recordReceivedFee()
+		}
+		if err != nil {
+			return err
+		}
+		fp.mu.Lock()
+		feeHash := fp.feeHash
+		fp.mu.Unlock()
+		return ticket.UpdateFeePaid(ctx, feeHash, c.Client.URL, c.Client.PubKey)
 	case udb.VSPFeeProcessPaid:
 		// If a VSP ticket has been paid, but confirm payment.
 		if len(vspTicket.Host) > 0 && !SameVSPHost(vspTicket.Host, c.Client.URL) {
 			// Cannot confirm a paid ticket that is already with another VSP.
-			return fmt.Errorf("ticket already paid or confirmed with another vsp")
+			return errOtherVSP
 		}
 		fp := c.feePayment(ctx, ticket, true)
 		if fp == nil {
@@ -391,7 +423,11 @@ func (c *VSPClient) Process(ctx context.Context, ticket *VSPTicket, feeTx *wire.
 			return c.Process(ctx, ticket, feeTx)
 		}
 		defer fp.procMu.Unlock()
-		return fp.confirmPayment()
+		unpaid, err := fp.checkPayment()
+		if unpaid {
+			return fp.reconcilePayment()
+		}
+		return err
 	case udb.VSPFeeProcessConfirmed:
 		// VSPTicket has already been confirmed, there is nothing to process.
 		return nil

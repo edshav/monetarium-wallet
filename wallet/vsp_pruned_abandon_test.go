@@ -182,8 +182,8 @@ func TestVSPPrunedTicketAbandonsFeeTx(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		funding string // "separate", "split" or "job"
-		// ownKept leaves the job's fee tx in ownFeeHash: the VSP holds
-		// another, and recording that one's hash failed.
+		// ownKept makes the job drop its fee tx but not its hash: the VSP
+		// holds a fee tx, and recording that failed.
 		ownKept     bool
 		vspNamesOwn bool // the VSP holds the job's fee tx
 		published   bool
@@ -213,8 +213,7 @@ func TestVSPPrunedTicketAbandonsFeeTx(t *testing.T) {
 		{name: "separate output, Process", funding: "separate", attempt: "process", wantUnspent: true},
 		{name: "split's fee output", funding: "split", wantUnspent: true},
 		{name: "made by the job", funding: "job", wantUnspent: true},
-		{name: "job's own fee tx after a failed write", funding: "separate", ownKept: true, wantUnspent: true,
-			wantSkips: 1},
+		{name: "job's own fee tx after a failed write", funding: "separate", ownKept: true, wantUnspent: true},
 		{name: "VSP holds the job's fee tx", funding: "separate", ownKept: true, vspNamesOwn: true,
 			wantUnspent: true},
 		{name: "fee tx published", funding: "separate", published: true, wantSkips: 1},
@@ -226,7 +225,7 @@ func TestVSPPrunedTicketAbandonsFeeTx(t *testing.T) {
 		{name: "separate output, Process during catch-up", funding: "separate", attempt: "process",
 			catchUp: "headers"},
 		{name: "job's own fee tx after a failed write, during catch-up", funding: "separate", ownKept: true,
-			catchUp: "headers", wantUnspent: true},
+			catchUp: "headers"},
 		{name: "VSP holds the job's fee tx, during catch-up", funding: "separate", ownKept: true, vspNamesOwn: true,
 			catchUp: "headers"},
 		{name: "rescan point unreadable", funding: "separate", catchUp: "unreadable"},
@@ -480,9 +479,6 @@ func TestVSPPrunedTicketAbandonsFeeTx(t *testing.T) {
 			}
 			skipsBefore := strings.Count(skips.String(), "not abandoning")
 			requestsBefore := requests.Load()
-			fp.mu.Lock()
-			ownBefore, feeBefore := fp.ownFeeHash, fp.feeHash
-			fp.mu.Unlock()
 			if tc.attempt == "process" {
 				err = c.Process(ctx, ticket, nil)
 			} else {
@@ -498,18 +494,6 @@ func TestVSPPrunedTicketAbandonsFeeTx(t *testing.T) {
 			goesOn := tc.ticket == "kept" || tc.catchUp == "view fails"
 			delayed := tc.ticket == "" && tc.catchUp != "" && tc.catchUp != "view fails"
 			if delayed {
-				// The replaced own fee tx is abandoned once; one the VSP
-				// holds stays the job's.
-				fp.mu.Lock()
-				own := fp.ownFeeHash
-				fp.mu.Unlock()
-				want := chainhash.Hash{}
-				if ownBefore == feeBefore {
-					want = ownBefore
-				}
-				if own != want {
-					t.Fatalf("job keeps own fee tx %v, want %v", own, want)
-				}
 				next := "reconcile payment"
 				if tc.attempt == "confirm" {
 					next = "confirm payment"
@@ -565,12 +549,11 @@ func TestVSPPrunedTicketAbandonsFeeTx(t *testing.T) {
 	}
 }
 
-// TestVSPTicketPrunedMidAttemptAbandonsFeeTx checks a ticket pruned while an
-// attempt waits for the VSP's fee quote: the attempt makes the fee tx, and
-// submitPayment's check stops it before paying, through Process and through a
-// scheduled reconcile.  The fee tx is abandoned and the job removed, or, while a
-// rescan point remains, both are kept and the record still names the fee tx.
-func TestVSPTicketPrunedMidAttemptAbandonsFeeTx(t *testing.T) {
+// TestVSPTicketPrunedMidAttemptMakesNoFeeTx checks a ticket pruned while an
+// attempt waits for the VSP's fee quote: the attempt makes no fee tx, through
+// Process and through a scheduled reconcile.  The job is removed, or, while a
+// rescan point remains, kept, and it pays once the rescan has the ticket.
+func TestVSPTicketPrunedMidAttemptMakesNoFeeTx(t *testing.T) {
 	for _, tc := range []struct {
 		via     string
 		catchUp bool
@@ -590,10 +573,13 @@ func TestVSPTicketPrunedMidAttemptAbandonsFeeTx(t *testing.T) {
 			var ticket *VSPTicket
 			var c *VSPClient
 			var f *vspPaymentFixture
-			var payfee atomic.Bool
+			var pruned, payfee atomic.Bool
 			c = testVSPClient(ctx, t, func(path string, body []byte) (int, any) {
 				switch path {
 				case "/api/v3/feeaddress":
+					if pruned.Swap(true) {
+						return testFeeAddressReply(ticket, body)
+					}
 					if err := c.wallet.AbandonTransaction(ctx, ticket.Hash()); err != nil {
 						t.Error(err)
 					}
@@ -609,6 +595,7 @@ func TestVSPTicketPrunedMidAttemptAbandonsFeeTx(t *testing.T) {
 				return apiError(types.ErrInternalError)
 			})
 			w := c.wallet
+			w.SetNetworkBackend(syncedNetwork{})
 			logs := &vspLogLines{}
 			c.log = slog.NewBackend(logs).Logger("VSP")
 			c.log.SetLevel(slog.LevelDebug)
@@ -647,24 +634,16 @@ func TestVSPTicketPrunedMidAttemptAbandonsFeeTx(t *testing.T) {
 				}
 				retry = testTakeScheduled(t, fp)
 			}
-			info, err := ticket.VSPTicketInfo(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if tc.catchUp && info.FeeHash == (chainhash.Hash{}) {
-				t.Fatal("the record names no fee tx")
-			}
-			held := testHoldsUnmined(ctx, t, w, info.FeeHash)
-			if payfee.Load() || held != tc.catchUp || testUnspentOutputs(ctx, t, w)[op] == tc.catchUp {
-				t.Fatalf("paid %v; wallet holds the fee tx %v; want no payment, and the fee tx held = %v",
-					payfee.Load(), held, tc.catchUp)
+			if n := unminedTxs(ctx, t, w); payfee.Load() || n != 0 || !testUnspentOutputs(ctx, t, w)[op] {
+				t.Fatalf("paid %v; wallet holds %d unmined txs; want no payment and none",
+					payfee.Load(), n)
 			}
 
 			if !tc.catchUp {
 				return
 			}
 			// The rescan records the ticket as mined; the scheduled
-			// reconcile pays the fee tx the attempt made.
+			// reconcile pays.
 			f.mine(ctx, t, ticket.rawTx)
 			err = walletdb.Update(ctx, w.db, func(dbtx walletdb.ReadWriteTx) error {
 				tip, _ := w.txStore.MainChainTip(dbtx)
@@ -683,10 +662,10 @@ func TestVSPTicketPrunedMidAttemptAbandonsFeeTx(t *testing.T) {
 			if infoErr != nil {
 				t.Fatal(infoErr)
 			}
-			if !payfee.Load() || after.FeeHash != info.FeeHash ||
+			if !payfee.Load() || !testHoldsUnmined(ctx, t, w, after.FeeHash) ||
 				after.FeeTxStatus != uint32(udb.VSPFeeProcessPaid) {
-				t.Fatalf("after the rescan: %v; paid %v, record %+v, want paid with %v",
-					err, payfee.Load(), after, info.FeeHash)
+				t.Fatalf("after the rescan: %v; paid %v, record %+v, want paid with a fee tx of the wallet",
+					err, payfee.Load(), after)
 			}
 		})
 	}
@@ -739,6 +718,7 @@ func TestVSPPrunedTicketResumesPayment(t *testing.T) {
 				return apiError(types.ErrInternalError)
 			})
 			w := c.wallet
+			w.SetNetworkBackend(syncedNetwork{})
 			// Coin selection for the new fee tx takes only mined outputs.
 			f := &vspPaymentFixture{w: w, cfg: basicWalletConfig,
 				tip: basicWalletConfig.Params.GenesisBlock.Header}

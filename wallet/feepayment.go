@@ -16,6 +16,7 @@ import (
 	"github.com/monetarium/monetarium-node/chaincfg/chainhash"
 	"github.com/monetarium/monetarium-node/chaincfg"
 	"github.com/monetarium/monetarium-node/crypto/rand"
+	"github.com/monetarium/monetarium-node/cointype"
 	"github.com/monetarium/monetarium-node/dcrutil"
 	"github.com/monetarium/monetarium-node/txscript/stdaddr"
 	"github.com/monetarium/monetarium-node/wire"
@@ -27,8 +28,12 @@ import (
 
 var (
 	errStopped    = errors.New("fee processing stopped")
-	errCatchingUp = errors.New("ticket not in the wallet while it catches up; retrying later")
+	errCatchingUp = errors.New("the wallet may miss the ticket or its fee tx while it catches up; retrying later")
 	errFeeTooHigh = errors.New("server fee amount too high")
+	errOtherVSP   = errors.New("ticket already paid or confirmed with another vsp")
+
+	errFeeTxSettled = errors.New("fee tx the VSP does not accept may be on the " +
+		"network, not paying again")
 )
 
 // A random amount of delay (between zero and these jitter constants) is added
@@ -60,11 +65,6 @@ type vspFeePayment struct {
 	feeTx   *wire.MsgTx
 	state   State
 	err     error
-	// ownFeeHash is the last fee tx of the job's own that recordReceivedFee
-	// dropped.  It abandons it once the VSP's recorded fee tx is another
-	// one, on that call or a later one: the VSP replaces its fee tx only
-	// after the one it held errored.
-	ownFeeHash chainhash.Hash
 
 	timerMu sync.Mutex
 	timer   *time.Timer
@@ -87,21 +87,6 @@ const (
 func (fp *vspFeePayment) removedExpiredOrSpent(retryName string, retry func() error) error {
 	gone, caughtUp := fp.ticketGone()
 	if gone {
-		// The fee tx spends the split or another output, not the
-		// ticket, so it still holds those inputs.  The own fee tx the
-		// VSP replaced is not needed either way, and only this job knows
-		// it: a restart before a later attempt would leave it holding
-		// its inputs.
-		fp.mu.Lock()
-		feeHash, ownHash := fp.feeHash, fp.ownFeeHash
-		fp.mu.Unlock()
-		// During catch-up a failed read or write keeps it for the next
-		// attempt; once caught up the job is removed below either way.
-		if ownHash != feeHash && fp.abandonFeeTx(ownHash) {
-			fp.mu.Lock()
-			fp.ownFeeHash = chainhash.Hash{}
-			fp.mu.Unlock()
-		}
 		if !caughtUp {
 			// While a rescan point remains, a ticket mined in a block
 			// the rescan has not recorded yet is missing too.  The
@@ -117,7 +102,12 @@ func (fp *vspFeePayment) removedExpiredOrSpent(retryName string, retry func() er
 		// with VSP sync) then resumes its payment; nothing resumes it by
 		// itself.
 		fp.remove("pruned")
-		fp.abandonFeeTx(feeHash)
+		// The fee tx spends the split or another output, not the
+		// ticket, so it still holds those inputs.
+		fp.mu.Lock()
+		feeHash := fp.feeHash
+		fp.mu.Unlock()
+		fp.client.abandonFeeTx(fp.ctx, fp.ticket, feeHash)
 		// nothing scheduled
 		return errStopped
 	}
@@ -127,6 +117,13 @@ func (fp *vspFeePayment) removedExpiredOrSpent(retryName string, retry func() er
 		reason = "expired"
 	case fp.ticket.Spent(fp.ctx):
 		reason = "spent"
+	default:
+		_ = walletdb.View(fp.ctx, fp.client.wallet.db, func(dbtx walletdb.ReadTx) error {
+			if fp.ticket.feeDone(dbtx, fp.client.URL) {
+				reason = "confirmed, or paid to another VSP"
+			}
+			return nil
+		})
 	}
 	if reason == "" {
 		return nil
@@ -152,20 +149,14 @@ func (fp *vspFeePayment) ticketGone() (gone, caughtUp bool) {
 	return gone, caughtUp
 }
 
-// abandonFeeTx abandons the job's unpublished fee tx feeHash, as
-// VSPClient.abandonFeeTx does.
-func (fp *vspFeePayment) abandonFeeTx(feeHash chainhash.Hash) bool {
-	return fp.client.abandonFeeTx(fp.ctx, fp.ticket, feeHash)
-}
-
 // abandonFeeTx removes the ticket's unpublished fee tx feeHash from the wallet
 // so its inputs can be spent again.  A tx that is not held unpublished is left
 // alone: the hash may come from the VSP, and a tx the network may have must
 // not be forgotten.  So is one another ticket's record names: a hash the VSP
 // named may be the fee tx of another of the wallet's tickets.
-func (c *VSPClient) abandonFeeTx(ctx context.Context, ticket *VSPTicket, feeHash chainhash.Hash) (settled bool) {
+func (c *VSPClient) abandonFeeTx(ctx context.Context, ticket *VSPTicket, feeHash chainhash.Hash) {
 	if feeHash == (chainhash.Hash{}) {
-		return true
+		return
 	}
 	w := c.wallet
 	var unpublished, otherTicket bool
@@ -193,21 +184,20 @@ func (c *VSPClient) abandonFeeTx(ctx context.Context, ticket *VSPTicket, feeHash
 	if err != nil || !unpublished || otherTicket {
 		c.log.Warnf("Ticket %v: not abandoning fee tx %v: unpublished %v, "+
 			"another ticket's %v, err %v", ticket, feeHash, unpublished, otherTicket, err)
-		return err == nil
+		return
 	}
 	err = w.AbandonTransaction(ctx, &feeHash)
 	if errors.Is(err, werrors.NotExist) {
 		// Removed meanwhile, as by the pass over VSP ticket records
 		// when a block connects.
 		c.log.Debugf("Ticket %v: fee tx %v already removed", ticket, feeHash)
-		return true
+		return
 	}
 	if err != nil {
 		c.log.Errorf("Ticket %v: abandon fee tx %v: %v", ticket, feeHash, err)
-		return false
+		return
 	}
 	c.log.Infof("Ticket %v: abandoned fee tx %v", ticket, feeHash)
-	return true
 }
 
 func (fp *vspFeePayment) remove(reason string) {
@@ -289,11 +279,7 @@ func (c *VSPClient) feePayment(ctx context.Context, ticket *VSPTicket, paidConfi
 	fee, err := ticket.FeeTx(ctx)
 	if err != nil {
 		// A fee hash is recorded for this ticket, but was not found in
-		// the wallet.  This should not happen and may require manual
-		// intervention.
-		//
-		// TODO: check ticketinfo and, if the fee is not paid, update it
-		// with a new fee instead of giving up.
+		// the wallet.  newFeeTx makes a new fee tx if the VSP needs one.
 		fp.err = fmt.Errorf("fee transaction not found in wallet: %w", err)
 		return fp
 	}
@@ -375,7 +361,7 @@ func (fp *vspFeePayment) task(name string, method func() error) func() {
 		fp.err = err
 		fp.mu.Unlock()
 		switch {
-		case errors.Is(err, errCatchingUp):
+		case errors.Is(err, errCatchingUp), errors.Is(err, errStopped):
 			fp.client.log.Debugf("Ticket %v: %v: %v", fp.ticket, name, err)
 		case err != nil:
 			fp.client.log.Errorf("Ticket %v: %v: %v", fp.ticket, name, err)
@@ -426,6 +412,9 @@ func (fp *vspFeePayment) receiveFeeAddress() error {
 	}
 
 	fp.client.log.Infof("VSP requires fee %v", feeAmount)
+	if feeAmount < 0 {
+		return fmt.Errorf("server fee amount %v is negative", feeAmount)
+	}
 	if maxFee := fp.client.maxFee(); feeAmount > maxFee {
 		return fmt.Errorf("%w: %v > %v", errFeeTooHigh,
 			feeAmount, maxFee)
@@ -448,13 +437,9 @@ func (fp *vspFeePayment) receiveFeeAddress() error {
 // If tx is nil, fp.feeTx may be assigned or modified, but the pointer will not
 // be dereferenced.
 func (fp *vspFeePayment) makeFeeTx(tx *wire.MsgTx) error {
-	ctx := fp.ctx
-	w := fp.client.wallet
-
 	fp.mu.Lock()
 	fee := fp.fee
 	fpFeeTx := fp.feeTx
-	feeAddr := fp.feeAddr
 	fp.mu.Unlock()
 
 	// The rest of this function will operate on the tx pointer, with fp.feeTx
@@ -483,33 +468,170 @@ func (fp *vspFeePayment) makeFeeTx(tx *wire.MsgTx) error {
 		if err != nil {
 			return err
 		}
+	}
+
+	return fp.newFeeTx(tx)
+}
+
+// newFeeTx gives the job a finished fee tx for the VSP's current quote,
+// assigning it to tx if not nil, and records it as the ticket's.  tx may have
+// inputs to spend.
+//
+// So that a ticket's fee is not paid twice, an earlier fee tx that pays the quote
+// is used again.  Otherwise the new one spends all of its inputs and takes its
+// place in the wallet.  One that is mined or published is not replaced: the job
+// keeps it, and errFeeTxSettled is returned if it does not pay the quote.  If the
+// wallet no longer has the earlier one, the new one spends its first input.
+func (fp *vspFeePayment) newFeeTx(tx *wire.MsgTx) error {
+	ctx := fp.ctx
+	w := fp.client.wallet
+
+	fp.mu.Lock()
+	fee := fp.fee
+	feeAddr := fp.feeAddr
+	fp.mu.Unlock()
+
+	synced := false
+	if n, err := w.NetworkBackend(); err == nil {
+		synced, _ = n.Synced(ctx)
+	}
+	// find looks for the earlier fee tx and the inputs a new one must spend.
+	find := func(dbtx walletdb.ReadTx) (feeTx *udb.TxDetails, settled bool, ins []*wire.TxIn, err error) {
+		if fp.ticket.feeDone(dbtx, fp.client.URL) {
+			return nil, false, nil, errStopped
+		}
+		feeTx, settled, err = fp.ticket.earlierFeeTx(ctx, dbtx, feeAddr)
+		if err != nil {
+			return nil, false, nil, err
+		}
+		if feeTx != nil {
+			return feeTx, settled, feeTx.MsgTx.TxIn, nil
+		}
+		if err := fp.ticket.checkNoFeeTxMissing(dbtx, synced); err != nil {
+			return nil, false, nil, err
+		}
+		coin, err := fp.ticket.feeCoin(dbtx)
+		if coin != nil {
+			ins = []*wire.TxIn{coin}
+		}
+		return nil, false, ins, err
+	}
+	var prev *udb.TxDetails
+	var settled bool
+	var ins []*wire.TxIn
+	err := walletdb.View(ctx, w.db, func(dbtx walletdb.ReadTx) error {
+		var err error
+		prev, settled, ins, err = find(dbtx)
+		return err
+	})
+	if errors.Is(err, werrors.NotExist) || errors.Is(err, errStopped) {
+		// The ticket was pruned, or its fee settled, meanwhile.
+		if err := fp.removedExpiredOrSpent("reconcile payment", fp.reconcilePayment); err != nil {
+			return err
+		}
+	}
+	if err != nil {
+		return err
+	}
+	use := func(feeTx *wire.MsgTx) {
 		fp.mu.Lock()
-		fee = fp.fee
-		feeAddr = fp.feeAddr
+		if tx == nil {
+			tx = feeTx
+		} else if tx != feeTx {
+			*tx = *feeTx
+		}
+		fp.feeTx = tx
+		fp.feeHash = tx.TxHash()
 		fp.mu.Unlock()
 	}
 
-	err := w.CreateVspPayment(ctx, tx, fee, feeAddr, fp.policy.FeeAcct, fp.policy.ChangeAcct)
+	if prev != nil {
+		again := paidTo(&prev.MsgTx, feeAddr) >= fee
+		if again || settled {
+			err := fp.ticket.UpdateFeePaid(ctx, prev.Hash, fp.client.URL, fp.client.PubKey)
+			if err != nil {
+				return err
+			}
+			use(&prev.MsgTx)
+			if !again {
+				return fmt.Errorf("%w: %v", errFeeTxSettled, &prev.Hash)
+			}
+			return nil
+		}
+	}
+
+	feeTx := tx
+	if feeTx == nil || len(ins) != 0 || len(feeTx.TxOut) != 0 {
+		feeTx = wire.NewMsgTx()
+	}
+	for _, in := range ins {
+		feeTx.AddTxIn(wire.NewTxIn(&in.PreviousOutPoint, in.ValueIn, nil))
+	}
+	err = w.createVspPayment(ctx, feeTx, fee, feeAddr, fp.policy.FeeAcct, fp.policy.ChangeAcct,
+		func(dbtx walletdb.ReadWriteTx) error {
+			// Another client's job for the ticket, or a block, may
+			// have added a fee tx meanwhile.
+			now, settled, nowIns, err := find(dbtx)
+			switch {
+			case err != nil:
+				return err
+			case settled || (now == nil) != (prev == nil) || now != nil && now.Hash != prev.Hash,
+				len(nowIns) != len(ins):
+				return errors.New("the ticket's fee tx changed meanwhile")
+			case prev != nil:
+				ns := dbtx.ReadWriteBucket(wtxmgrNamespaceKey)
+				err = w.txStore.RemoveUnconfirmed(ns, &prev.MsgTx, &prev.Hash)
+			}
+			if err != nil {
+				return err
+			}
+			return fp.ticket.putNewFeeTx(dbtx, feeTx, prev, fp.client.URL, fp.client.PubKey)
+		})
+	if errors.Is(err, errStopped) {
+		if err := fp.removedExpiredOrSpent("reconcile payment", fp.reconcilePayment); err != nil {
+			return err
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("unable to create VSP fee tx for ticket %v: %w", fp.ticket, err)
 	}
-
-	feeHash := tx.TxHash()
-	err = fp.ticket.UpdateFeePaid(ctx, feeHash, fp.client.URL, fp.client.PubKey)
-	if err != nil {
-		// CreateVspPayment already added the tx to the wallet.  Abandon
-		// it, or each retry would leave another one holding inputs.
-		fp.abandonFeeTx(feeHash)
-		return err
+	use(feeTx)
+	if prev != nil {
+		w.NtfnServer.notifyRemovedTransaction(prev.Hash)
+		fp.client.log.Infof("Ticket %v: fee tx %v replaced by %v", fp.ticket,
+			&prev.Hash, feeTx.TxHash())
 	}
-
-	fp.mu.Lock()
-	fp.feeTx = tx
-	fp.feeHash = feeHash
-	fp.mu.Unlock()
 
 	// nothing scheduled
 	return nil
+}
+
+// forgetReplacedFeeTx makes the job drop a finished fee tx the wallet no longer
+// holds: another client's job for the ticket replaced it, or a block did.
+// newFeeTx then finds the one in its place.
+func (fp *vspFeePayment) forgetReplacedFeeTx() {
+	fp.mu.Lock()
+	defer fp.mu.Unlock()
+	if fp.feeTx == nil || len(fp.feeTx.TxOut) == 0 {
+		return
+	}
+	hash := fp.feeTx.TxHash()
+	if !fp.client.wallet.holdsTx(fp.ctx, &hash) {
+		fp.feeTx = nil
+		fp.fee = 0
+	}
+}
+
+// paidTo returns what the first VAR output of tx paying to addr pays, as the VSP
+// counts it, or -1 if none does.
+func paidTo(tx *wire.MsgTx, addr stdaddr.Address) dcrutil.Amount {
+	vers, script := addr.PaymentScript()
+	for _, out := range tx.TxOut {
+		if out.CoinType == cointype.CoinTypeVAR && out.Version == vers && bytes.Equal(out.PkScript, script) {
+			return dcrutil.Amount(out.Value)
+		}
+	}
+	return -1
 }
 
 func (c *VSPClient) status(ctx context.Context, ticket *VSPTicket) (*types.TicketStatusResponse, error) {
@@ -560,9 +682,8 @@ func (fp *vspFeePayment) reconcilePayment() error {
 
 	// A fee amount and address must have been created by this point.
 	// Ensure that the fee transaction can be created, otherwise reschedule
-	// this method until it is.  There is no need to check the wallet for a
-	// fee transaction matching a known hash; this is performed when
-	// creating the feePayment.
+	// this method until it is.
+	fp.forgetReplacedFeeTx()
 	fp.mu.Lock()
 	feeTx := fp.feeTx
 	startHash := fp.feeHash
@@ -572,11 +693,10 @@ func (fp *vspFeePayment) reconcilePayment() error {
 		if err != nil {
 			var apiErr types.ErrorResponse
 			isAPIErr := errors.As(err, &apiErr)
-			// A concurrent Process call made a fee tx meanwhile: a
-			// made fee tx sets a new hash; one the VSP finds invalid
-			// or cannot broadcast zeroes it.
+			// A fee tx a concurrent Process call made meanwhile sets a
+			// new hash.
 			fp.mu.Lock()
-			made := fp.feeHash != startHash && fp.feeHash != (chainhash.Hash{})
+			made := fp.feeHash != startHash
 			fp.mu.Unlock()
 			switch {
 			case isAPIErr && apiErr.Code == types.ErrTicketCannotVote:
@@ -601,7 +721,7 @@ func (fp *vspFeePayment) reconcilePayment() error {
 				// failed one may be half built, or hold inputs a ticket
 				// purchase has since unlocked.
 				fp.mu.Lock()
-				if fp.feeHash == startHash || fp.feeHash == (chainhash.Hash{}) {
+				if !made {
 					fp.fee = 0
 					fp.feeTx = nil
 				}
@@ -627,30 +747,16 @@ func (fp *vspFeePayment) reconcilePayment() error {
 	fp.mu.Lock()
 	feeHash := fp.feeHash
 	fp.mu.Unlock()
-	var apiErr types.ErrorResponse
-	if errors.As(err, &apiErr) {
-		switch apiErr.Code {
-		case types.ErrFeeAlreadyReceived:
-			// The VSP may still be holding the fee tx unbroadcast, so it
-			// stays unpublished until confirmPayment sees it broadcast or,
-			// in SPV mode, a peer relays it.
-			err = nil
-		case types.ErrInvalidFeeTx, types.ErrCannotBroadcastFee,
-			types.ErrCannotBroadcastFeeUnknownOutputs:
-			// A failed write must not skip the abandon and the retry.
-			if markErr := fp.ticket.UpdateFeeErrored(ctx, fp.client.URL, fp.client.PubKey); markErr != nil {
-				fp.client.log.Errorf("Ticket %v: mark fee errored: %v", fp.ticket, markErr)
-			}
-			// The VSP will not take this tx.  Abandon it so its inputs
-			// are spendable again, then make a new fee transaction.
-			fp.abandonFeeTx(feeHash)
-			fp.mu.Lock()
-			fp.feeHash = chainhash.Hash{}
-			fp.feeTx = nil
-			fp.fee = 0
-			fp.mu.Unlock()
-			// err not nilled, so reconcile payment is rescheduled.
-		}
+	switch {
+	case isFeeAlreadyReceived(err):
+		// The VSP may still be holding the fee tx unbroadcast, so it
+		// stays unpublished until confirmPayment sees it broadcast or,
+		// in SPV mode, a peer relays it.
+		err = nil
+	case errors.Is(err, errFeeTooHigh):
+		// As above; submitPayment marked the fee errored.
+		fp.remove("VSP fee above the configured maximum")
+		return err
 	}
 	if err != nil {
 		// Nothing left to try except trying again.
@@ -682,24 +788,16 @@ func isFeeAlreadyReceived(err error) bool {
 	return errors.As(err, &apiErr) && apiErr.Code == types.ErrFeeAlreadyReceived
 }
 
-// recordReceivedFee records the fee tx the VSP already holds for the ticket as
-// paid, and confirms it.  The VSP answers a fee address request with
-// ErrFeeAlreadyReceived once it holds a fee tx, for example one paid before the
-// wallet was restored from seed.  The job stops using its own fee tx and fee
-// quote, so a retry asks the VSP again.  Once the VSP names its fee tx, a
-// finished fee tx the job holds, or the one an earlier call dropped and kept
-// in ownFeeHash, is abandoned if it is not that one and is unpublished.
+// recordReceivedFee records as paid the fee of a ticket the VSP already holds a
+// fee tx for, and confirms it.  The VSP answers a fee address request with
+// ErrFeeAlreadyReceived then, for example for a fee paid before the wallet was
+// restored from seed.  The record names the fee tx the VSP names, unless it names
+// one the wallet has.  The job stops using its fee quote, so a retry asks the VSP
+// again.
 func (fp *vspFeePayment) recordReceivedFee() error {
 	ctx := fp.ctx
 
 	fp.mu.Lock()
-	// The job's fee tx, if it holds one, or the one an earlier call
-	// dropped before it could record the VSP's.  Not fp.feeHash, which an
-	// earlier reply may have set to a hash the VSP named.
-	if fp.feeTx != nil && len(fp.feeTx.TxOut) != 0 {
-		fp.ownFeeHash = fp.feeTx.TxHash()
-	}
-	ownHash := fp.ownFeeHash
 	fp.feeTx = nil
 	fp.fee = 0
 	fp.mu.Unlock()
@@ -713,25 +811,79 @@ func (fp *vspFeePayment) recordReceivedFee() error {
 		err = fmt.Errorf("VSP reports a received fee but no fee tx hash")
 	}
 	if err == nil {
-		fp.mu.Lock()
-		fp.feeHash = *feeHash
-		fp.mu.Unlock()
 		err = fp.ticket.UpdateFeePaid(ctx, *feeHash, fp.client.URL, fp.client.PubKey)
+	}
+	var recorded chainhash.Hash
+	if err == nil {
+		recorded, err = fp.ticket.FeeHash(ctx)
 	}
 	if err != nil {
 		fp.schedule("reconcile payment", fp.reconcilePayment)
 		return err
 	}
-	if ownHash != *feeHash {
-		// The job's fee tx will never be paid; abandoning it frees its
-		// inputs.  abandonFeeTx skips a zero hash, a published tx, a tx
-		// the wallet does not hold and one another ticket's record names.
-		fp.abandonFeeTx(ownHash)
-	}
+	fp.mu.Lock()
+	fp.feeHash = recorded
+	fp.mu.Unlock()
 	return fp.confirmPayment()
 }
 
-func (fp *vspFeePayment) submitPayment() (err error) {
+// submitPayment sends the job's fee tx to the VSP.  If the VSP refuses it, the
+// VSP is asked for a new quote, and the same fee tx or one that replaces it is
+// sent once more.  If that fails too, the fee is marked errored.
+func (fp *vspFeePayment) submitPayment() error {
+	err := fp.sendFeeTx()
+	if !feeTxRefused(err) {
+		return err
+	}
+	fp.client.log.Warnf("Ticket %v: %v; asking for a new quote", fp.ticket, err)
+
+	err = fp.receiveFeeAddress()
+	if isFeeAlreadyReceived(err) {
+		return err
+	}
+	if err == nil {
+		fp.mu.Lock()
+		feeTx := fp.feeTx
+		fp.mu.Unlock()
+		err = fp.newFeeTx(feeTx)
+	}
+	if err == nil {
+		err = fp.sendFeeTx()
+		if !feeTxRefused(err) {
+			return err
+		}
+	}
+	if errors.Is(err, errStopped) || errors.Is(err, errCatchingUp) {
+		return err
+	}
+	// The next attempt sends the fee tx again, or asks for a new quote.
+	fp.mu.Lock()
+	fp.fee = 0
+	fp.mu.Unlock()
+	markErr := fp.ticket.UpdateFeeErrored(fp.ctx, fp.client.URL, fp.client.PubKey)
+	if markErr != nil {
+		fp.client.log.Errorf("Ticket %v: mark fee errored: %v", fp.ticket, markErr)
+	}
+	return err
+}
+
+// feeTxRefused reports whether err is the VSP refusing the fee tx it was sent.
+func feeTxRefused(err error) bool {
+	var apiErr types.ErrorResponse
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.Code {
+	case types.ErrFeeExpired, types.ErrFeeTooSmall, types.ErrUnknownTicket,
+		types.ErrInvalidFeeTx, types.ErrCannotBroadcastFee,
+		types.ErrCannotBroadcastFeeUnknownOutputs:
+		return true
+	}
+	return false
+}
+
+// sendFeeTx makes the fee tx if the job has none yet, and sends it to the VSP.
+func (fp *vspFeePayment) sendFeeTx() (err error) {
 	ctx := fp.ctx
 
 	// stop processing if ticket is expired, spent or pruned, or wait
@@ -765,6 +917,10 @@ func (fp *vspFeePayment) submitPayment() (err error) {
 		return err
 	}
 
+	if err := fp.ticket.recordSentFeeTx(ctx, feeTx); err != nil {
+		return err
+	}
+
 	req := types.PayFeeRequest{
 		Timestamp:      time.Now().Unix(),
 		TicketHash:     fp.ticket.Hash().String(),
@@ -777,23 +933,6 @@ func (fp *vspFeePayment) submitPayment() (err error) {
 
 	_, err = fp.client.PayFee(ctx, req, fp.ticket.CommitmentAddr())
 	if err != nil {
-		var apiErr types.ErrorResponse
-		if errors.As(err, &apiErr) && apiErr.Code == types.ErrFeeExpired {
-			// Fee has been expired, so abandon current feetx and forget
-			// the expired fee amount.  The retry then asks the VSP for a
-			// new fee and makes a new fee tx.
-			fp.abandonFeeTx(feeTx.TxHash())
-			fp.mu.Lock()
-			fp.feeTx = nil
-			fp.feeHash = chainhash.Hash{}
-			fp.fee = 0
-			fp.mu.Unlock()
-			// The abandoned tx must not stay recorded as paid: after a
-			// restart nothing would resume the payment.
-			if markErr := fp.ticket.UpdateFeeErrored(ctx, fp.client.URL, fp.client.PubKey); markErr != nil {
-				fp.client.log.Errorf("Ticket %v: mark fee errored: %v", fp.ticket, markErr)
-			}
-		}
 		return fmt.Errorf("payfee: %w", err)
 	}
 
@@ -805,15 +944,25 @@ func (fp *vspFeePayment) submitPayment() (err error) {
 
 // confirmPayment will remove the fee payment processing when the fee has
 // reached sufficient confirmations, and reschedule itself if the fee is not
-// confirmed yet.  If the fee tx is ever removed from the wallet, this will
-// schedule another reconcile.
-func (fp *vspFeePayment) confirmPayment() (err error) {
+// confirmed yet.  If the VSP does not hold a good fee tx for the ticket, this
+// will schedule another reconcile.
+func (fp *vspFeePayment) confirmPayment() error {
+	unpaid, err := fp.checkPayment()
+	if unpaid {
+		fp.schedule("reconcile payment", fp.reconcilePayment)
+	}
+	return err
+}
+
+// checkPayment is confirmPayment, except that it schedules nothing when the VSP
+// does not hold a good fee tx for the ticket.  It then reports unpaid.
+func (fp *vspFeePayment) checkPayment() (unpaid bool, err error) {
 	ctx := fp.ctx
 
 	// stop processing if ticket is expired, spent or pruned, or wait
 	// for the rescan
 	if err := fp.removedExpiredOrSpent("confirm payment", fp.confirmPayment); err != nil {
-		return err
+		return false, err
 	}
 
 	defer func() {
@@ -823,10 +972,15 @@ func (fp *vspFeePayment) confirmPayment() (err error) {
 	}()
 
 	status, err := fp.client.status(ctx, fp.ticket)
+	var apiErr types.ErrorResponse
+	if errors.As(err, &apiErr) && apiErr.Code == types.ErrUnknownTicket {
+		fp.client.log.Warnf("VSP does not know ticket %v -- restarting payment", fp.ticket)
+		return true, nil
+	}
 	if err != nil {
 		fp.client.log.Warnf("Rescheduling status check for %v: %v", fp.ticket, err)
 		fp.schedule("confirm payment", fp.confirmPayment)
-		return nil
+		return false, nil
 	}
 
 	fp.mu.Lock()
@@ -838,7 +992,7 @@ func (fp *vspFeePayment) confirmPayment() (err error) {
 		// VSP has received the fee tx but has not yet broadcast it.
 		// VSP will only broadcast the tx when ticket has 6+ confirmations.
 		fp.schedule("confirm payment", fp.confirmPayment)
-		return nil
+		return false, nil
 	case "broadcast":
 		fp.client.log.Infof("VSP has successfully sent the fee tx for %v", fp.ticket)
 		// Broadcasted, but not confirmed.  The network knows the fee tx
@@ -847,33 +1001,40 @@ func (fp *vspFeePayment) confirmPayment() (err error) {
 		if status.FeeTxHash == feeHash.String() {
 			err = fp.client.wallet.SetPublished(ctx, &feeHash, true)
 			if err != nil {
-				return err
+				return false, err
 			}
 		}
 		fp.schedule("confirm payment", fp.confirmPayment)
-		return nil
+		return false, nil
 	case "confirmed":
+		vspHash, err := chainhash.NewHashFromStr(status.FeeTxHash)
+		if err == nil && *vspHash != (chainhash.Hash{}) {
+			feeHash = *vspHash
+		}
 		// Removed only once recorded: a removed job's retry does nothing.
 		err = fp.ticket.UpdateFeeConfirmed(ctx, feeHash, fp.client.URL, fp.client.PubKey)
 		if err != nil {
-			return err
+			return false, err
 		}
 		fp.remove("confirmed by VSP")
 		// nothing scheduled
-		return nil
+		return false, nil
 	case "error":
 		fp.client.log.Warnf("VSP failed to broadcast feetx for %v -- restarting payment",
 			fp.ticket)
-		fp.schedule("reconcile payment", fp.reconcilePayment)
-		return nil
+		return true, nil
+	case "none":
+		fp.client.log.Warnf("VSP has no feetx for %v -- restarting payment", fp.ticket)
+		return true, nil
 	default:
 		// TODO: transition fp into a dedicated unknown/error state instead
-		// of just logging.
+		// of just logging and asking again.
 		fp.client.log.Warnf("VSP responded with unknown FeeTxStatus %q for %v",
 			status.FeeTxStatus, fp.ticket)
+		fp.schedule("confirm payment", fp.confirmPayment)
 	}
 
-	return nil
+	return false, nil
 }
 
 func marshalTx(tx *wire.MsgTx) (string, error) {

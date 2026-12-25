@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"math/big"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -5881,6 +5882,16 @@ func (s sigDataSource) GetScript(a stdaddr.Address) ([]byte, error) { return s.s
 func (w *Wallet) CreateVspPayment(ctx context.Context, tx *wire.MsgTx, fee dcrutil.Amount,
 	feeAddr stdaddr.Address, feeAcct uint32, changeAcct uint32) error {
 
+	return w.createVspPayment(ctx, tx, fee, feeAddr, feeAcct, changeAcct, nil)
+}
+
+// createVspPayment is CreateVspPayment with a function, if not nil, to run in
+// the database transaction that adds tx to the wallet, before tx is added.  An
+// error from it adds nothing.
+func (w *Wallet) createVspPayment(ctx context.Context, tx *wire.MsgTx, fee dcrutil.Amount,
+	feeAddr stdaddr.Address, feeAcct uint32, changeAcct uint32,
+	before func(walletdb.ReadWriteTx) error) error {
+
 	// The inputs must pay the VSP fee plus the miner fee of a fee tx with
 	// that many inputs.  Reserve more until they do: none may have been
 	// reserved yet, for fee payments begun on already purchased tickets, or
@@ -5925,6 +5936,12 @@ func (w *Wallet) CreateVspPayment(ctx context.Context, tx *wire.MsgTx, fee dcrut
 			return errors.E(errors.Bug, "no outputs reserved to pay fee")
 		}
 		for _, in := range extra {
+			// An unlocked input of tx can be selected too.
+			if slices.ContainsFunc(tx.TxIn, func(have *wire.TxIn) bool {
+				return have.PreviousOutPoint == in.OutPoint
+			}) {
+				continue
+			}
 			tx.AddTxIn(wire.NewTxIn(&in.OutPoint, in.PrevOut.Value, nil))
 			input += in.PrevOut.Value
 		}
@@ -5997,12 +6014,7 @@ func (w *Wallet) CreateVspPayment(ctx context.Context, tx *wire.MsgTx, fee dcrut
 	if err != nil {
 		return err
 	}
-	err = w.AddTransaction(ctx, tx, nil)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return w.addTransaction(ctx, tx, nil, before)
 }
 
 // SignTransaction uses secrets of the wallet, as well as additional secrets
@@ -7154,23 +7166,19 @@ func (w *Wallet) UnprocessedTickets(ctx context.Context) ([]*VSPTicket, error) {
 	hashes := make([]*chainhash.Hash, 0)
 	err := w.ForUnspentUnexpiredTickets(ctx, func(hash *chainhash.Hash) error {
 		// Skip tickets which have a fee tx already associated with
-		// them; they are already processed by some vsp.
-		_, err := w.VSPFeeHashForTicket(ctx, hash)
-		if err == nil {
+		// them; they are already processed by some vsp.  A fee tx of an
+		// errored fee is only kept to be sent again or replaced.  Skip
+		// tickets which already have a confirmed VSP fee too.
+		vspTicket, err := w.VSPTicket(ctx, hash)
+		switch {
+		case errors.Is(err, errors.NotExist):
+			// Expected for unmanaged tickets.
+		case err != nil:
+			return err
+		case vspTicket.FeeTxStatus == uint32(udb.VSPFeeProcessConfirmed):
 			return nil
-		}
-
-		// Skip tickets which already have a confirmed VSP fee.
-		confirmed, err := w.IsVSPTicketConfirmed(ctx, hash)
-		if err != nil {
-			// NotExist error is expected for unmanaged tickets, it can be
-			// ignored. Any other errors should propagate upwards.
-			if !errors.Is(err, errors.NotExist) {
-				return err
-			}
-		}
-
-		if confirmed {
+		case vspTicket.FeeHash != (chainhash.Hash{}) &&
+			vspTicket.FeeTxStatus != uint32(udb.VSPFeeProcessErrored):
 			return nil
 		}
 

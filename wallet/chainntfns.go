@@ -327,6 +327,14 @@ func (w *Wallet) ChainSwitch(ctx context.Context, forest *SidechainForest, chain
 // configured in manual ticket mode.  It is up to network syncers to avoid
 // calling this method on unmined tickets.
 func (w *Wallet) AddTransaction(ctx context.Context, tx *wire.MsgTx, blockHash *chainhash.Hash) error {
+	return w.addTransaction(ctx, tx, blockHash, nil)
+}
+
+// addTransaction is AddTransaction with a function, if not nil, to run first in
+// the database transaction that adds tx.  An error from it adds nothing.
+func (w *Wallet) addTransaction(ctx context.Context, tx *wire.MsgTx, blockHash *chainhash.Hash,
+	before func(walletdb.ReadWriteTx) error) error {
+
 	const op errors.Op = "wallet.AddTransaction"
 
 	w.recentlyPublishedMu.Lock()
@@ -347,6 +355,12 @@ func (w *Wallet) AddTransaction(ctx context.Context, tx *wire.MsgTx, blockHash *
 	var watchOutPoints []wire.OutPoint
 	err := walletdb.Update(ctx, w.db, func(dbtx walletdb.ReadWriteTx) error {
 		txmgrNs := dbtx.ReadBucket(wtxmgrNamespaceKey)
+
+		if before != nil {
+			if err := before(dbtx); err != nil {
+				return err
+			}
+		}
 
 		rec, err := udb.NewTxRecordFromMsgTx(tx, time.Now())
 		if err != nil {
@@ -492,7 +506,10 @@ func (w *Wallet) processTransactionRecord(ctx context.Context, dbtx walletdb.Rea
 			return nil, nil
 		}
 	} else {
-		err = w.txStore.InsertMinedTx(dbtx, rec, &blockMeta.Hash)
+		err = w.followMinedFeeTx(dbtx, rec)
+		if err == nil {
+			err = w.txStore.InsertMinedTx(dbtx, rec, &blockMeta.Hash)
+		}
 	}
 	if err != nil {
 		return nil, errors.E(op, err)

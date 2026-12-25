@@ -146,8 +146,8 @@ func testVSPTicketExpiring(ctx context.Context, t *testing.T, c *VSPClient, in w
 }
 
 // TestVSPExpiredFeeRequestsNewQuote checks that once the VSP reports the fee
-// as expired, the next attempt asks the VSP for a new fee amount and address
-// instead of paying the expired quote again.
+// as expired, the attempt asks the VSP for a new fee amount and address instead
+// of paying the expired quote again.
 func TestVSPExpiredFeeRequestsNewQuote(t *testing.T) {
 	ctx := context.Background()
 	var feeAddressCalls atomic.Int32
@@ -177,15 +177,12 @@ func TestVSPExpiredFeeRequestsNewQuote(t *testing.T) {
 
 	var apiErr types.ErrorResponse
 	err := fp.submitPayment()
-	if !errors.As(err, &apiErr) || apiErr.Code != types.ErrFeeExpired {
-		t.Fatalf("submitPayment: want ErrFeeExpired, got %v", err)
-	}
-
 	// The fake VSP refuses the new quote; only the request matters here.
-	_ = fp.makeFeeTx(nil)
+	if !errors.As(err, &apiErr) || apiErr.Code != types.ErrInternalError {
+		t.Fatalf("submitPayment: want the feeaddress request's error, got %v", err)
+	}
 	if n := feeAddressCalls.Load(); n != 1 {
-		t.Fatalf("after an expired fee, the next attempt made %d feeaddress "+
-			"requests, want 1", n)
+		t.Fatalf("after an expired fee, the attempt made %d feeaddress requests, want 1", n)
 	}
 }
 
@@ -281,14 +278,12 @@ func TestVSPReconcileRetryRequestsNewQuote(t *testing.T) {
 // TestVSPReconcileRetryKeepsFinishedFeeTx checks that a failed attempt keeps a
 // fee transaction, and its fee, that a concurrent Process call finished for the
 // same ticket while the attempt waited on the VSP. If Process left its fee tx
-// unfinished, or a concurrent attempt cleared it, the retry must ask for the
-// fee again.
+// unfinished, the retry must ask for the fee again.
 func TestVSPReconcileRetryKeepsFinishedFeeTx(t *testing.T) {
 	tests := []struct {
-		name      string
-		startHash chainhash.Hash // fee hash of the job when the attempt starts
-		process   func(fp *vspFeePayment, other *wire.MsgTx)
-		wantKept  bool
+		name     string
+		process  func(fp *vspFeePayment, other *wire.MsgTx)
+		wantKept bool
 	}{{
 		// Process records the hash once its fee tx is made.
 		name: "finished",
@@ -303,16 +298,6 @@ func TestVSPReconcileRetryKeepsFinishedFeeTx(t *testing.T) {
 		name: "unfinished",
 		process: func(fp *vspFeePayment, other *wire.MsgTx) {
 			fp.feeTx = other
-		},
-	}, {
-		// A concurrent attempt whose fee tx the VSP rejected clears the
-		// tx and the hash. The job still holds an earlier, expired fee's
-		// hash.
-		name:      "failed",
-		startHash: chainhash.Hash{0xee},
-		process: func(fp *vspFeePayment, _ *wire.MsgTx) {
-			fp.feeTx = nil
-			fp.feeHash = chainhash.Hash{}
 		},
 	}}
 	for _, tc := range tests {
@@ -332,12 +317,11 @@ func TestVSPReconcileRetryKeepsFinishedFeeTx(t *testing.T) {
 				return apiError(types.ErrInternalError)
 			})
 			fp = &vspFeePayment{
-				client:  c,
-				ctx:     ctx,
-				ticket:  testVSPTicket(ctx, t, c, 1),
-				policy:  c.policy,
-				params:  c.wallet.chainParams,
-				feeHash: tc.startHash,
+				client: c,
+				ctx:    ctx,
+				ticket: testVSPTicket(ctx, t, c, 1),
+				policy: c.policy,
+				params: c.wallet.chainParams,
 			}
 			c.jobs[*fp.ticket.Hash()] = fp
 

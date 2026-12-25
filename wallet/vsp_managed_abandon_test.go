@@ -17,40 +17,30 @@ import (
 	"github.com/monetarium/monetarium-wallet/wallet/walletdb"
 )
 
-// TestVSPProcessManagedTicketsAbandonsOwnFeeTx checks the fee tx the wallet
-// recorded for a ticket when ProcessManagedTickets records the fee tx the VSP
-// holds, received, broadcast or confirmed.  If the VSP names another tx, the
-// wallet's unpublished one is abandoned, so its input is spendable again and
-// the balance is back to what it was before it.  It is kept when the VSP
-// names it, when it was published, when another ticket's record names it,
-// when it was sent to another VSP, when the VSP names no fee tx or its fee
-// errored, and when recording the VSP's hash fails.  A record that names no
-// VSP counts as this VSP's, as in Process.
-func TestVSPProcessManagedTicketsAbandonsOwnFeeTx(t *testing.T) {
+// TestVSPProcessManagedTicketsKeepsOwnFeeTx checks the fee tx the wallet
+// recorded for a ticket when ProcessManagedTickets asks the VSP about it.  It
+// stays in the wallet and in the record, whichever fee tx the VSP names and
+// whatever its status, also when it was sent to another VSP.  A record that
+// names no VSP counts as this VSP's, as in Process.
+func TestVSPProcessManagedTicketsKeepsOwnFeeTx(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		feeStatus   string // the VSP's FeeTxStatus
 		vspNamesOwn bool   // the VSP's fee tx is the wallet's
-		published   bool
-		otherTicket bool // another ticket's record names the wallet's fee tx
-		otherVSP    bool // the wallet's fee tx went to another VSP
-		noHost      bool // the ticket's record names no VSP
-		noVSPHash   bool // the VSP names no fee tx
-		failWrites  bool // recording the VSP's hash fails
-		wantUnspent bool
+		otherVSP    bool   // the wallet's fee tx went to another VSP
+		noHost      bool   // the ticket's record names no VSP
+		noVSPHash   bool   // the VSP names no fee tx
+		failWrites  bool   // recording the VSP's hash fails
 	}{
-		{name: "confirmed, VSP names another fee tx", feeStatus: "confirmed", wantUnspent: true},
-		{name: "received, VSP names another fee tx", feeStatus: "received", wantUnspent: true},
+		{name: "confirmed, VSP names another fee tx", feeStatus: "confirmed"},
+		{name: "received, VSP names another fee tx", feeStatus: "received"},
 		{name: "VSP names the wallet's fee tx", feeStatus: "confirmed", vspNamesOwn: true},
-		{name: "wallet's fee tx published", feeStatus: "confirmed", published: true},
-		{name: "another ticket names the fee tx", feeStatus: "confirmed", otherTicket: true},
 		{name: "fee tx sent to another VSP", feeStatus: "confirmed", otherVSP: true},
-		{name: "broadcast, VSP names another fee tx", feeStatus: "broadcast", wantUnspent: true},
+		{name: "broadcast, VSP names another fee tx", feeStatus: "broadcast"},
 		// An errored fee would take the wallet's tx again.
 		{name: "VSP fee errored", feeStatus: "error"},
-		{name: "record names no VSP", feeStatus: "confirmed", noHost: true, wantUnspent: true},
+		{name: "record names no VSP", feeStatus: "confirmed", noHost: true},
 		{name: "confirmed without a fee hash", feeStatus: "confirmed", noVSPHash: true},
-		{name: "recording the VSP's hash fails, received", feeStatus: "received", failWrites: true},
 		{name: "recording the VSP's hash fails, confirmed", feeStatus: "confirmed", failWrites: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -79,7 +69,6 @@ func TestVSPProcessManagedTicketsAbandonsOwnFeeTx(t *testing.T) {
 
 			// A fee tx paid before a restart, recorded unpublished.
 			op := testWalletOutput(ctx, t, w, 2)
-			before := testSpendable(ctx, t, w)
 			own := wire.NewMsgTx()
 			own.AddTxIn(wire.NewTxIn(op, 1e8, nil))
 			if err := w.CreateVspPayment(ctx, own, 1e7, ticket.votingAddr, 0, 0); err != nil {
@@ -92,17 +81,6 @@ func TestVSPProcessManagedTicketsAbandonsOwnFeeTx(t *testing.T) {
 			}
 			if err := ticket.UpdateFeeStarted(ctx, ownHash, host, c.PubKey); err != nil {
 				t.Fatal(err)
-			}
-			if tc.published {
-				if err := w.SetPublished(ctx, &ownHash, true); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if tc.otherTicket {
-				other := testVSPTicket(ctx, t, c, 3)
-				if err := other.UpdateFeeStarted(ctx, ownHash, c.URL, c.PubKey); err != nil {
-					t.Fatal(err)
-				}
 			}
 			if tc.vspNamesOwn {
 				vspFeeHash = ownHash
@@ -132,28 +110,22 @@ func TestVSPProcessManagedTicketsAbandonsOwnFeeTx(t *testing.T) {
 			}
 
 			err := c.ProcessManagedTickets(ctx, []*VSPTicket{ticket})
-			if tc.failWrites {
-				if err == nil {
-					t.Fatal("ProcessManagedTickets: want the failed write's error")
-				}
-			} else {
-				if err != nil {
-					t.Fatal(err)
-				}
-				info, err := ticket.VSPTicketInfo(ctx)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if want := vspFeeHash; !tc.noVSPHash && info.FeeHash != want {
-					t.Fatalf("fee hash %v, want the VSP's %v", info.FeeHash, vspFeeHash)
-				}
+			if tc.failWrites != (err != nil) {
+				t.Fatalf("ProcessManagedTickets: %v, want an error %v", err, tc.failWrites)
 			}
-			if unspent := testUnspentOutputs(ctx, t, w)[*op]; unspent != tc.wantUnspent {
-				t.Fatalf("wallet's fee tx input unspent = %v, want %v", unspent, tc.wantUnspent)
+			info, err := ticket.VSPTicketInfo(ctx)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if after := testSpendable(ctx, t, w); tc.wantUnspent && after != before {
-				t.Fatalf("spendable balance %v after the abandon, want %v as before the fee tx",
-					after, before)
+			if info.FeeHash != ownHash {
+				t.Fatalf("fee hash %v, want %v", info.FeeHash, ownHash)
+			}
+			confirmed := info.FeeTxStatus == uint32(udb.VSPFeeProcessConfirmed)
+			if want := tc.feeStatus == "confirmed" && !tc.failWrites && !tc.otherVSP; confirmed != want {
+				t.Fatalf("fee confirmed = %v, want %v", confirmed, want)
+			}
+			if !testHoldsUnmined(ctx, t, w, ownHash) {
+				t.Fatal("the wallet's fee tx is gone")
 			}
 		})
 	}

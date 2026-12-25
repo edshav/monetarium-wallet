@@ -30,21 +30,18 @@ import (
 // the purchase's fee tx for the scheduled attempt: the purchase unlocks those
 // inputs once Process fails and may spend them, and a failed fee tx may have
 // outputs but no signatures.  A scheduled attempt that runs while Process waits
-// for it owns the fee status: a fee tx it made and paid stays paid, and one
-// the VSP rejected stays errored without the purchase's tx taking its place.
+// for it owns the fee status: a fee tx it made and paid stays paid.
 func TestVSPProcessDropsCallerFeeTxOnFailure(t *testing.T) {
 	tests := []struct {
 		name       string
 		feeAddress bool // the VSP quotes a fee
-		// attempt, if set, is what a scheduled attempt running while
-		// Process waits for it does: "pays" makes and pays a fee tx,
-		// "rejected" drops a fee tx the VSP refused.
-		attempt string
+		// pays makes a scheduled attempt, running while Process waits
+		// for it, make and pay a fee tx.
+		pays bool
 	}{
 		{name: "fee address fails"},
 		{name: "fee tx fails", feeAddress: true},
-		{name: "scheduled attempt paid while Process waited", attempt: "pays"},
-		{name: "scheduled attempt's fee tx rejected while Process waited", attempt: "rejected"},
+		{name: "scheduled attempt paid while Process waited", pays: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -71,34 +68,21 @@ func TestVSPProcessDropsCallerFeeTxOnFailure(t *testing.T) {
 			fp := c.feePayment(ctx, ticket, false)
 			fp.stop()
 			var attemptTx *wire.MsgTx
-			if tc.attempt == "rejected" {
-				// The job holds an earlier fee tx.
-				old := wire.NewMsgTx()
-				old.AddTxOut(wire.NewTxOut(1e7, []byte{0x52}))
-				fp.feeTx, fp.feeHash = old, old.TxHash()
-			}
-			if tc.attempt != "" {
+			if tc.pays {
 				fp.procMu.Lock() // the attempt is running
 			}
 			errc := make(chan error, 1)
 			go func() { errc <- c.Process(ctx, ticket, purchaseTx) }()
-			if tc.attempt != "" {
+			if tc.pays {
 				waitBlockedOnMutex(t, "(*VSPClient).Process")
-				var err error
 				fp.mu.Lock()
-				switch tc.attempt {
-				case "pays":
-					if fp.feeTx != nil {
-						t.Error("Process gave the job the purchase's fee tx before it held the lock")
-					}
-					attemptTx = wire.NewMsgTx()
-					attemptTx.AddTxOut(wire.NewTxOut(1e7, []byte{0x51}))
-					fp.feeTx, fp.feeHash = attemptTx, attemptTx.TxHash()
-					err = ticket.UpdateFeePaid(ctx, attemptTx.TxHash(), c.URL, c.PubKey)
-				case "rejected":
-					fp.feeTx, fp.feeHash = nil, chainhash.Hash{}
-					err = ticket.UpdateFeeErrored(ctx, c.URL, c.PubKey)
+				if fp.feeTx != nil {
+					t.Error("Process gave the job the purchase's fee tx before it held the lock")
 				}
+				attemptTx = signedFeeTx(0xcb)
+				insertUnmined(ctx, t, c.wallet, attemptTx, true)
+				fp.feeTx, fp.feeHash = attemptTx, attemptTx.TxHash()
+				err := ticket.UpdateFeePaid(ctx, attemptTx.TxHash(), c.URL, c.PubKey)
 				fp.mu.Unlock()
 				if err != nil {
 					t.Fatal(err)
@@ -126,7 +110,7 @@ func TestVSPProcessDropsCallerFeeTxOnFailure(t *testing.T) {
 				t.Fatalf("job's fee tx: got %p, want %p (purchase's %p)", fp.feeTx, attemptTx, purchaseTx)
 			}
 			want := udb.VSPFeeProcessErrored
-			if tc.attempt == "pays" {
+			if tc.pays {
 				want = udb.VSPFeeProcessPaid
 			}
 			info, err := ticket.VSPTicketInfo(ctx)
@@ -166,12 +150,15 @@ func insertUnmined(ctx context.Context, t *testing.T, w *Wallet, tx *wire.MsgTx,
 // failVSPWrites makes every fee status write of c fail with errors.Invalid:
 // the wallet keys the VSP's record by its URL, and bbolt refuses keys over
 // 32 KiB.  Requests still reach the fake VSP, under a longer path.
+// It still names the same VSP: trailing slashes do not count.
 func failVSPWrites(c *VSPClient) {
-	c.URL += "/" + strings.Repeat("v", 1<<15)
+	c.URL += strings.Repeat("/", 1<<15)
 }
 
 // TestVSPExpiredFeeMarksErrored checks that after the VSP reports the fee as
-// expired, the ticket is no longer recorded as paid with the abandoned tx.
+// expired and gives no new quote, the ticket is no longer recorded as paid, and
+// the wallet, the job and the record keep the fee tx, for the next attempt to
+// send again or replace.
 func TestVSPExpiredFeeMarksErrored(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -233,14 +220,15 @@ func TestVSPExpiredFeeMarksErrored(t *testing.T) {
 			fp.mu.Lock()
 			feeHash := fp.feeHash
 			fp.mu.Unlock()
-			if feeHash != (chainhash.Hash{}) {
-				t.Fatalf("payment still holds the abandoned fee hash %v", feeHash)
-			}
 			expired := feeTx.TxHash()
-			_, _, err := c.wallet.TxBlock(ctx, &expired)
-			kept := tc.published || tc.otherTicket
-			if gone := errors.Is(err, errors.NotExist); gone == kept {
-				t.Fatalf("expired fee tx gone from the wallet: %v, want %v (err %v)", gone, !kept, err)
+			if feeHash != expired {
+				t.Fatalf("the job holds the fee hash %v, want %v", feeHash, expired)
+			}
+			if info, err := ticket.VSPTicketInfo(ctx); err != nil || info.FeeHash != expired {
+				t.Fatalf("record %+v, %v; want the fee tx %v", info, err, expired)
+			}
+			if _, _, err := c.wallet.TxBlock(ctx, &expired); err != nil {
+				t.Fatalf("expired fee tx not in the wallet: %v", err)
 			}
 		})
 	}
@@ -267,10 +255,10 @@ func walletFundedFeeTx(ctx context.Context, t *testing.T, w *Wallet, id byte) *w
 	return feeTx
 }
 
-// TestVSPRejectedNewFeeTxIsAbandoned checks that a fee tx reconcilePayment
-// makes and the VSP then rejects in the same attempt is removed from the
-// wallet, so its inputs can be spent again.
-func TestVSPRejectedNewFeeTxIsAbandoned(t *testing.T) {
+// TestVSPRejectedNewFeeTxIsKept checks that a fee tx reconcilePayment makes and
+// the VSP then rejects in the same attempt stays in the wallet and in the
+// ticket's record, for the next attempt to send again or replace.
+func TestVSPRejectedNewFeeTxIsKept(t *testing.T) {
 	ctx := context.Background()
 	c := testVSPClient(ctx, t, func(string, []byte) (int, any) {
 		return apiError(types.ErrInvalidFeeTx)
@@ -299,16 +287,20 @@ func TestVSPRejectedNewFeeTxIsAbandoned(t *testing.T) {
 		t.Fatal("test setup: the fee tx was not made")
 	}
 	feeHash := feeTx.TxHash()
-	if _, _, err := w.TxBlock(ctx, &feeHash); !errors.Is(err, errors.NotExist) {
-		t.Fatalf("the rejected fee tx is still in the wallet (err %v)", err)
+	if !testHoldsUnmined(ctx, t, w, feeHash) {
+		t.Fatal("the rejected fee tx is not in the wallet")
+	}
+	info, err := ticket.VSPTicketInfo(ctx)
+	if err != nil || info.FeeHash != feeHash || info.FeeTxStatus != uint32(udb.VSPFeeProcessErrored) {
+		t.Fatalf("record %+v, %v; want errored with %v", info, err, feeHash)
 	}
 }
 
-// TestVSPRejectedFeeTxIsAbandoned checks that a fee tx the VSP rejects is
-// removed from the wallet so its inputs can be spent again, and that a new fee
-// is requested on the retry, even when the errored status cannot be written.
-// When it can, the ticket is recorded as errored.
-func TestVSPRejectedFeeTxIsAbandoned(t *testing.T) {
+// TestVSPRejectedFeeTxIsKept checks that a fee tx the VSP rejects, giving no new
+// quote, stays in the wallet, and that a new fee is requested on the retry, even
+// when the errored status cannot be written.  When it can, the ticket is
+// recorded as errored.
+func TestVSPRejectedFeeTxIsKept(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		code        types.ErrorCode
@@ -320,7 +312,6 @@ func TestVSPRejectedFeeTxIsAbandoned(t *testing.T) {
 		{name: "invalid, status write fails", code: types.ErrInvalidFeeTx, failWrites: true},
 		{name: "cannot broadcast", code: types.ErrCannotBroadcastFee},
 		{name: "unknown outputs", code: types.ErrCannotBroadcastFeeUnknownOutputs},
-		// The VSP names a tx the wallet published: it stays.
 		{name: "published tx", code: types.ErrInvalidFeeTx, published: true},
 		{name: "another ticket names the tx", code: types.ErrInvalidFeeTx, otherTicket: true},
 	} {
@@ -367,10 +358,8 @@ func TestVSPRejectedFeeTxIsAbandoned(t *testing.T) {
 				t.Fatal("no retry scheduled after the VSP rejected the fee tx")
 			}
 			fp.stop()
-			_, _, err = c.wallet.TxBlock(ctx, &feeHash)
-			kept := tc.published || tc.otherTicket
-			if gone := errors.Is(err, errors.NotExist); gone == kept {
-				t.Fatalf("fee tx gone from the wallet: %v, want %v (err %v)", gone, !kept, err)
+			if _, _, err := c.wallet.TxBlock(ctx, &feeHash); err != nil {
+				t.Fatalf("fee tx not in the wallet: %v", err)
 			}
 			fp.mu.Lock()
 			fee := fp.fee
@@ -406,6 +395,7 @@ func TestVSPReconcileRetriesFailedPaidWrite(t *testing.T) {
 	ticket := testVSPTicket(ctx, t, c, 1)
 	failVSPWrites(c)
 	feeTx := signedFeeTx(0xcf)
+	insertUnmined(ctx, t, c.wallet, feeTx, true)
 	fp := &vspFeePayment{
 		client:  c,
 		ctx:     ctx,
@@ -623,8 +613,8 @@ func TestVSPFeeWorkHoldsProcessingLock(t *testing.T) {
 	fp.stop() // the attempt rescheduled itself; its timer would hold the lock
 
 	// With a finished fee tx in the job, Process submits it.
-	finished := wire.NewMsgTx()
-	finished.AddTxOut(wire.NewTxOut(1e7, []byte{0x51}))
+	finished := signedFeeTx(0xcc)
+	insertUnmined(ctx, t, c.wallet, finished, true)
 	fp.mu.Lock()
 	fp.feeTx = finished
 	fp.mu.Unlock()

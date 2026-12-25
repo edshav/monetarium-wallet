@@ -6,6 +6,7 @@ package wallet
 
 import (
 	"github.com/monetarium/monetarium-node/chaincfg/chainhash"
+	"github.com/monetarium/monetarium-node/wire"
 	"github.com/monetarium/monetarium-wallet/wallet/udb"
 	"github.com/monetarium/monetarium-wallet/wallet/walletdb"
 )
@@ -14,9 +15,9 @@ import (
 // name when the wallet no longer has the record's ticket, so their inputs can
 // be spent again.  A fee job does the same when it finds its ticket gone, but
 // a ticket can leave the wallet while no job runs for it.  A fee tx a record
-// of a ticket the wallet still has names is kept, as are published and mined
-// txs.  The records stay, so a ticket mined later can still be paid.  It
-// returns the removed hashes.
+// of a ticket the wallet still has names is kept until the ticket is spent or
+// expired for good.  Published and mined txs are always kept.  The records stay,
+// so a ticket mined later can still be paid.  It returns the removed hashes.
 func (w *Wallet) abandonOrphanFeeTxs(dbtx walletdb.ReadWriteTx) ([]*chainhash.Hash, error) {
 	ns := dbtx.ReadWriteBucket(wtxmgrNamespaceKey)
 	unpublished, err := udb.UnpublishedHashes(ns)
@@ -33,7 +34,7 @@ func (w *Wallet) abandonOrphanFeeTxs(dbtx walletdb.ReadWriteTx) ([]*chainhash.Ha
 	err = udb.ForEachVSPTicket(dbtx, func(ticketHash chainhash.Hash, t *udb.VSPTicket) error {
 		if u := uses[t.FeeHash]; u != nil {
 			u.named = true
-			u.held = u.held || w.txStore.ExistsTx(ns, &ticketHash)
+			u.held = u.held || w.txStore.ExistsTx(ns, &ticketHash) && !w.ticketOver(dbtx, &ticketHash)
 		}
 		return nil
 	})
@@ -55,8 +56,27 @@ func (w *Wallet) abandonOrphanFeeTxs(dbtx walletdb.ReadWriteTx) ([]*chainhash.Ha
 		if err := w.txStore.RemoveUnconfirmed(ns, &details.MsgTx, &h); err != nil {
 			return removed, err
 		}
-		log.Infof("Abandoned fee tx %v of a VSP ticket the wallet no longer has", &h)
+		log.Infof("Abandoned fee tx %v, which no VSP ticket of the wallet needs", &h)
 		removed = append(removed, &h)
 	}
 	return removed, nil
+}
+
+// ticketOver reports whether the ticket is spent or expired, so many blocks ago
+// that no reorg is expected to undo it.
+func (w *Wallet) ticketOver(dbtx walletdb.ReadTx, ticketHash *chainhash.Hash) bool {
+	_, tip := w.txStore.MainChainTip(dbtx)
+	buried := tip - int32(w.chainParams.CoinbaseMaturity)
+	spender, _, err := w.txStore.Spender(dbtx, &wire.OutPoint{Hash: *ticketHash, Tree: wire.TxTreeStake})
+	if err == nil {
+		hash := spender.TxHash()
+		height, err := w.txStore.TxBlockHeight(dbtx, &hash)
+		return err == nil && height >= 0 && height <= buried
+	}
+	height, err := w.txStore.TxBlockHeight(dbtx, ticketHash)
+	if err != nil || height < 0 {
+		return false
+	}
+	// As VSPTicket.ExpiryHeight.
+	return height+int32(w.chainParams.TicketMaturity)+1+int32(w.chainParams.TicketExpiry) <= buried
 }
