@@ -64,8 +64,13 @@ func (w *Wallet) UnspentOutputs(ctx context.Context, policy OutputSelectionPolic
 				continue
 			}
 
-			// Ignore outputs that are not controlled by the account.
-			_, addrs := stdscript.ExtractAddrs(scriptVersionAssumed, output.PkScript, w.chainParams)
+			// Ignore outputs that are not controlled by the account, and
+			// bare multisig outputs, which the wallet's own selection
+			// does not take either: other keys may have to sign.
+			class, addrs := stdscript.ExtractAddrs(scriptVersionAssumed, output.PkScript, w.chainParams)
+			if class == stdscript.STMultiSig {
+				continue
+			}
 			if len(addrs) == 0 {
 				// Cannot determine which account this belongs
 				// to without a valid address.  TODO: Fix this

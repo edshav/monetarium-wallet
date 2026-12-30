@@ -2838,7 +2838,7 @@ func (s *Server) getUnconfirmedBalance(ctx context.Context, icmd any) (any, erro
 		return nil, err
 	}
 
-	return (bals.Total - bals.Spendable).ToCoin(), nil
+	return (bals.Total - bals.Spendable - bals.BareMultisig).ToCoin(), nil
 }
 
 // getCFilterV2 implements the getcfilterv2 command.

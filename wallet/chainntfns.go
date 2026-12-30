@@ -781,7 +781,7 @@ func (w *Wallet) ticketConsolidationHash160(dbtx walletdb.ReadTx,
 	addrmgrNs walletdb.ReadBucket, ticketHash *chainhash.Hash,
 	ticketAddr stdaddr.StakeAddress, commitmentHash160 []byte) ([]byte, error) {
 
-	accountNumber, err := w.manager.AddrAccount(addrmgrNs, ticketAddr)
+	accountNumber, err := w.manager.HashAccount(addrmgrNs, ticketAddr)
 	if err != nil {
 		log.Debugf("No local account for ticket %v commitment address "+
 			"(expected for a VSP voting wallet); consolidating SSFee to "+

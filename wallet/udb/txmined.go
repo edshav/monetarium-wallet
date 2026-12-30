@@ -1182,6 +1182,17 @@ func (s *Store) fetchAccountForPkScript(addrmgrNs walletdb.ReadBucket,
 	return s.acctLookupFunc(addrmgrNs, addrs[0])
 }
 
+// paysOtherKind returns whether pkScript pays an address with a hash that the
+// address manager records as the other kind of hash, for which the wallet cannot
+// sign.  Such outputs are not credited, but older versions did credit them.
+func (s *Store) paysOtherKind(addrmgrNs walletdb.ReadBucket, pkScript []byte) bool {
+	if stdscript.IsMultiSigScriptV0(pkScript) {
+		return false // spare the parsing of every key
+	}
+	_, addrs := stdscript.ExtractAddrs(scriptVersionAssumed, pkScript, s.chainParams)
+	return len(addrs) == 1 && hashOfOtherKind(addrmgrNs, addrs[0])
+}
+
 // moveMinedTx moves a transaction record from the unmined buckets to block
 // buckets.
 func (s *Store) moveMinedTx(ns walletdb.ReadWriteBucket, addrmgrNs walletdb.ReadBucket, rec *TxRecord, recKey, recVal []byte, block *BlockMeta) error {
@@ -2880,10 +2891,12 @@ func (s *Store) RandomUTXO(dbtx walletdb.ReadTx, minConf, syncHeight int32, coin
 	return s.outputCreditInfo(ns, op, &block)
 }
 
-// UnspentOutputs returns all unspent received transaction outputs for the specified coin type.
+// UnspentOutputs returns all unspent received transaction outputs for the specified coin type,
+// without those that pay the other kind of a known hash.
 // The order is undefined.
 func (s *Store) UnspentOutputs(dbtx walletdb.ReadTx, coinType cointype.CoinType) ([]*Credit, error) {
 	ns := dbtx.ReadBucket(wtxmgrBucketKey)
+	addrmgrNs := dbtx.ReadBucket(waddrmgrBucketKey)
 	var unspent []*Credit
 
 	var op wire.OutPoint
@@ -2925,6 +2938,9 @@ func (s *Store) UnspentOutputs(dbtx walletdb.ReadTx, coinType cointype.CoinType)
 				return nil, err
 			}
 
+			if s.paysOtherKind(addrmgrNs, cred.PkScript) {
+				continue
+			}
 			unspent = append(unspent, cred)
 		}
 		c.Close()
@@ -2963,6 +2979,9 @@ func (s *Store) UnspentOutputs(dbtx walletdb.ReadTx, coinType cointype.CoinType)
 				return nil, err
 			}
 
+			if s.paysOtherKind(addrmgrNs, cred.PkScript) {
+				continue
+			}
 			unspent = append(unspent, cred)
 		}
 		c.Close()
@@ -3808,6 +3827,9 @@ func (s *Store) MakeInputSourceWithCoinType(dbtx walletdb.ReadTx, account uint32
 				if err != nil {
 					return nil, err
 				}
+				if s.paysOtherKind(addrmgrNs, pkScript) {
+					continue
+				}
 				thisAcct, err := s.fetchAccountForPkScript(addrmgrNs, cVal, nil, pkScript)
 				if err != nil {
 					return nil, err
@@ -3916,6 +3938,9 @@ func (s *Store) MakeInputSourceWithCoinType(dbtx walletdb.ReadTx, account uint32
 				pkScript, err = s.fastCreditPkScriptLookup(ns, nil, k)
 				if err != nil {
 					return nil, err
+				}
+				if s.paysOtherKind(addrmgrNs, pkScript) {
+					continue
 				}
 				thisAcct, err := s.fetchAccountForPkScript(addrmgrNs, nil, v, pkScript)
 				if err != nil {
@@ -4063,6 +4088,9 @@ func (s *Store) balanceFullScan(dbtx walletdb.ReadTx, minConf int32, syncHeight 
 				c.Close()
 				return nil, err
 			}
+			if s.paysOtherKind(addrmgrNs, pkScript) {
+				continue
+			}
 			thisAcct, err := s.fetchAccountForPkScript(addrmgrNs, cVal, nil, pkScript)
 			if err != nil {
 				c.Close()
@@ -4113,7 +4141,12 @@ func (s *Store) balanceFullScan(dbtx walletdb.ReadTx, minConf int32, syncHeight 
 				matureOutput := (requiresMaturity &&
 					coinbaseMatured(s.chainParams, height, syncHeight))
 
-				if (isConfirmed && !requiresMaturity) || matureOutput {
+				usable := (isConfirmed && !requiresMaturity) || matureOutput
+				if usable && stdscript.IsMultiSigScriptV0(pkScript) {
+					if coinType == cointype.CoinTypeVAR {
+						ab.BareMultisig += utxoAmt
+					}
+				} else if usable {
 					// Update per-coin balance
 					coinBalance.Spendable += utxoAmt
 					// Update legacy VAR balance for backward compatibility
@@ -4228,6 +4261,9 @@ func (s *Store) balanceFullScan(dbtx walletdb.ReadTx, minConf int32, syncHeight 
 				c.Close()
 				return nil, err
 			}
+			if s.paysOtherKind(addrmgrNs, pkScript) {
+				continue
+			}
 			thisAcct, err := s.fetchAccountForPkScript(addrmgrNs, cVal, nil, pkScript)
 			if err != nil {
 				c.Close()
@@ -4290,7 +4326,8 @@ func (s *Store) balanceFullScan(dbtx walletdb.ReadTx, minConf int32, syncHeight 
 				matureOutput := (requiresMaturity &&
 					coinbaseMatured(s.chainParams, height, syncHeight))
 
-				if (isConfirmed && !requiresMaturity) || matureOutput {
+				if ((isConfirmed && !requiresMaturity) || matureOutput) &&
+					!stdscript.IsMultiSigScriptV0(pkScript) {
 					coinBalance.Spendable += utxoAmt
 					coinBalance.SKASpendable = coinBalance.SKASpendable.Add(skaAmt)
 				} else if requiresMaturity && !matureOutput {
@@ -4339,6 +4376,9 @@ func (s *Store) balanceFullScan(dbtx walletdb.ReadTx, minConf int32, syncHeight 
 				c.Close()
 				return nil, err
 			}
+			if s.paysOtherKind(addrmgrNs, pkScript) {
+				continue
+			}
 			thisAcct, err := s.fetchAccountForPkScript(addrmgrNs, nil, v, pkScript)
 			if err != nil {
 				c.Close()
@@ -4376,7 +4416,8 @@ func (s *Store) balanceFullScan(dbtx walletdb.ReadTx, minConf int32, syncHeight 
 			case opNonstake:
 				// The node rejects any spend of an unmined output of a tx
 				// with an expiry, and selection skips it.
-				if minConf == 0 && !unpublished && !fetchRawCreditHasExpiry(v, DBVersion) {
+				if minConf == 0 && !unpublished && !fetchRawCreditHasExpiry(v, DBVersion) &&
+					!stdscript.IsMultiSigScriptV0(pkScript) {
 					coinBalance.Spendable += utxoAmt
 					if coinType == cointype.CoinTypeVAR {
 						ab.Spendable += utxoAmt
@@ -4442,6 +4483,9 @@ func (s *Store) balanceFullScan(dbtx walletdb.ReadTx, minConf int32, syncHeight 
 				c.Close()
 				return nil, err
 			}
+			if s.paysOtherKind(addrmgrNs, pkScript) {
+				continue
+			}
 			thisAcct, err := s.fetchAccountForPkScript(addrmgrNs, nil, v, pkScript)
 			if err != nil {
 				c.Close()
@@ -4491,7 +4535,8 @@ func (s *Store) balanceFullScan(dbtx walletdb.ReadTx, minConf int32, syncHeight 
 			case opNonstake:
 				// SSFee MF (miner fee) or regular SKA transfers.  An
 				// unmined output with an expiry is not spendable, as above.
-				if minConf == 0 && !unpublished && !fetchRawCreditHasExpiry(v, DBVersion) {
+				if minConf == 0 && !unpublished && !fetchRawCreditHasExpiry(v, DBVersion) &&
+					!stdscript.IsMultiSigScriptV0(pkScript) {
 					coinBalance.Spendable += utxoAmt
 					coinBalance.SKASpendable = coinBalance.SKASpendable.Add(skaAmt)
 				} else if !fetchRawUnminedCreditTagIsCoinbase(v) {
@@ -4557,6 +4602,9 @@ func (s *Store) balanceFullScan(dbtx walletdb.ReadTx, minConf int32, syncHeight 
 // double-count footgun where the int64 view of an SKA atom count is
 // either silently zeroed (above int64 max) or duplicated against
 // SKASpendable (when it fits).
+//
+// Spendable leaves out bare multisig outputs, which no input selection takes.
+// Total counts them.
 type CoinBalance struct {
 	CoinType                cointype.CoinType
 	ImmatureCoinbaseRewards dcrutil.Amount
@@ -4589,6 +4637,11 @@ type Balances struct {
 	Total                   dcrutil.Amount
 	VotingAuthority         dcrutil.Amount
 	Unconfirmed             dcrutil.Amount
+
+	// BareMultisig is the amount of mined bare multisig outputs that only
+	// their kind keeps out of Spendable.  Of the amounts here, only Total
+	// includes them.
+	BareMultisig dcrutil.Amount
 
 	// Multi-coin support: breakdown by coin type
 	CoinTypeBalances map[cointype.CoinType]CoinBalance
@@ -4670,6 +4723,9 @@ func (s *Store) AccountBalanceByCoinType(dbtx walletdb.ReadTx, minConf int32, ac
 				c.Close()
 				return balance, err
 			}
+			if s.paysOtherKind(addrmgrNs, pkScript) {
+				continue
+			}
 			thisAcct, err := s.fetchAccountForPkScript(addrmgrNs, cVal, nil, pkScript)
 			if err != nil {
 				c.Close()
@@ -4722,7 +4778,8 @@ func (s *Store) AccountBalanceByCoinType(dbtx walletdb.ReadTx, minConf int32, ac
 				matureOutput := (requiresMaturity &&
 					coinbaseMatured(s.chainParams, height, syncHeight))
 
-				if (isConfirmed && !requiresMaturity) || matureOutput {
+				if ((isConfirmed && !requiresMaturity) || matureOutput) &&
+					!stdscript.IsMultiSigScriptV0(pkScript) {
 					balance.Spendable += utxoAmt
 					if isSKA {
 						balance.SKASpendable = balance.SKASpendable.Add(skaAmt)
@@ -4812,6 +4869,9 @@ func (s *Store) AccountBalanceByCoinType(dbtx walletdb.ReadTx, minConf int32, ac
 				if err != nil {
 					c.Close()
 					return balance, err
+				}
+				if s.paysOtherKind(addrmgrNs, pkScript) {
+					continue
 				}
 				thisAcct, err := s.fetchAccountForPkScript(addrmgrNs, nil, v, pkScript)
 				if err != nil {

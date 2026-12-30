@@ -6,6 +6,7 @@
 package udb
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
 	"fmt"
@@ -23,6 +24,7 @@ import (
 	"github.com/monetarium/monetarium-node/dcrutil"
 	"github.com/monetarium/monetarium-node/hdkeychain"
 	"github.com/monetarium/monetarium-node/txscript/stdaddr"
+	"github.com/monetarium/monetarium-node/txscript/stdscript"
 	"github.com/monetarium/monetarium-node/wire"
 	"golang.org/x/crypto/blake2b"
 	"golang.org/x/crypto/chacha20poly1305"
@@ -984,6 +986,33 @@ func addressID(address stdaddr.Address) ([]byte, error) {
 	}
 }
 
+// hashOfOtherKind returns whether the hash160 of address is recorded, but as
+// the other kind of hash: address is P2SH and the hash is that of a public key,
+// or address pays to a public key and the hash is that of a script.  Addresses
+// are recorded by their hash alone, and the wallet cannot sign for an output
+// that pays such an address.  This includes addresses of other signature types
+// than ECDSA, which the wallet does not sign with.
+func hashOfOtherKind(ns walletdb.ReadBucket, address stdaddr.Address) bool {
+	address = normalizeAddress(address)
+	id, err := addressID(address)
+	if err != nil {
+		return false
+	}
+	addrHash := sha256.Sum256(id)
+	row := ns.NestedReadBucket(addrBucketName).Get(addrHash[:])
+	if len(row) == 0 {
+		return false
+	}
+	// The script tells the kind for every implementation of an address.
+	switch stdscript.DetermineScriptType(address.PaymentScript()) {
+	case stdscript.STPubKeyHashEcdsaSecp256k1:
+		return addressType(row[0]) == adtScript
+	case stdscript.STScriptHash:
+		return addressType(row[0]) != adtScript
+	}
+	return true
+}
+
 // loadAddress attempts to load the passed address from the database.
 //
 // This function MUST be called with the manager lock held for writes.
@@ -992,6 +1021,9 @@ func (m *Manager) loadAddress(ns walletdb.ReadBucket, address stdaddr.Address) (
 	id, err := addressID(normalizeAddress(address))
 	if err != nil {
 		return nil, err
+	}
+	if hashOfOtherKind(ns, address) {
+		return nil, errors.E(errors.NotExist, errors.Errorf("no address %s", address))
 	}
 	rowInterface, err := fetchAddress(ns, id)
 	if err != nil {
@@ -1011,7 +1043,8 @@ func (m *Manager) loadAddress(ns walletdb.ReadBucket, address stdaddr.Address) (
 // in that it also potentially contains extra information needed to sign
 // transactions such as the associated private key for pay-to-pubkey and
 // pay-to-pubkey-hash addresses and the script associated with
-// pay-to-script-hash addresses.
+// pay-to-script-hash addresses.  An address with the hash of a known address of
+// the other kind (public key or script) is not known.
 func (m *Manager) Address(ns walletdb.ReadBucket, address stdaddr.Address) (ManagedAddress, error) {
 	address = normalizeAddress(address)
 	defer m.mtx.Unlock()
@@ -1022,6 +1055,15 @@ func (m *Manager) Address(ns walletdb.ReadBucket, address stdaddr.Address) (Mana
 
 // AddrAccount returns the account to which the given address belongs.
 func (m *Manager) AddrAccount(ns walletdb.ReadBucket, address stdaddr.Address) (uint32, error) {
+	if hashOfOtherKind(ns, address) {
+		return 0, errors.E(errors.NotExist, errors.Errorf("no address %v", address))
+	}
+	return m.HashAccount(ns, address)
+}
+
+// HashAccount returns the account to which the hash of address belongs, which
+// may be recorded as the other kind of hash (public key or script).
+func (m *Manager) HashAccount(ns walletdb.ReadBucket, address stdaddr.Address) (uint32, error) {
 	id, err := addressID(normalizeAddress(address))
 	if err != nil {
 		return 0, err
@@ -1229,6 +1271,14 @@ func (m *Manager) ConvertToWatchingOnly(ns walletdb.ReadWriteBucket) error {
 // known to the address manager.
 func (m *Manager) ExistsHash160(ns walletdb.ReadBucket, hash160 []byte) bool {
 	return existsAddress(ns, hash160)
+}
+
+// ExistsAddress returns whether an address with a hash160 is known to the
+// address manager, as the same kind of address.  It returns false for the
+// address of a public key itself, which Address looks up by its hash.
+func (m *Manager) ExistsAddress(ns walletdb.ReadBucket, address stdaddr.Address) bool {
+	id, err := addressID(address)
+	return err == nil && existsAddress(ns, id) && !hashOfOtherKind(ns, address)
 }
 
 // ImportPrivateKey imports a WIF private key into the address manager.  The

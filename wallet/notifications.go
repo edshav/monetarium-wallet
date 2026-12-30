@@ -80,7 +80,7 @@ func lookupInputAccount(dbtx walletdb.ReadTx, w *Wallet, details *udb.TxDetails,
 		return 0
 	}
 
-	inputAcct, err := w.manager.AddrAccount(addrmgrNs, addrs[0])
+	inputAcct, err := w.manager.HashAccount(addrmgrNs, addrs[0])
 	if err != nil {
 		log.Errorf("Cannot fetch account for previous output %v: %v", prevOP, err)
 		return 0
@@ -101,6 +101,9 @@ func lookupOutputChain(dbtx walletdb.ReadTx, w *Wallet, details *udb.TxDetails,
 	}
 
 	ma, err := w.manager.Address(addrmgrNs, addrs[0])
+	if errors.Is(err, errors.NotExist) {
+		return // not an address of the wallet
+	}
 	if err != nil {
 		log.Errorf("Cannot fetch account for wallet output: %v", err)
 		return
@@ -208,6 +211,9 @@ func makeTxSummary(dbtx walletdb.ReadTx, w *Wallet, details *udb.TxDetails) Tran
 			continue
 		}
 		acct, internal, address, amount, skaAmount, outputScript := lookupOutputChain(dbtx, w, details, credit)
+		if address == nil {
+			continue // the first address is not the wallet's
+		}
 		outputs = append(outputs, TransactionSummaryOutput{
 			Index:        credit.Index,
 			Account:      acct,

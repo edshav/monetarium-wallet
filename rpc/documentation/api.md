@@ -593,7 +593,7 @@ and unspendable immature coinbase balances.
 - `int64 spendable`: The spendable balance, given some number of required
   confirmations, counted in Atoms.  This equals the total balance when the
   required number of confirmations is zero and there are no immature coinbase
-  outputs.
+  outputs.  Bare multisig outputs are in the total balance and never in this one.
 
 - `int64 immature_reward`: The total value of all immature coinbase outputs,
   counted in Atoms.
@@ -609,7 +609,8 @@ and unspendable immature coinbase balances.
 
 - `int64 unconfirmed`: The total value of all unconfirmed transactions with
    with reference to the minimum number of confirmations for a transaction
-   (minconf). If minconf is 0 unconfirmed will be 0, otherwise unconfirmed
+   (minconf). If minconf is 0 unconfirmed will only have unmined outputs that
+   are not spendable, such as bare multisig ones, otherwise unconfirmed
    will be the total balance of transactions that do fulfill the requested
    minconf.  
 
@@ -2206,7 +2207,8 @@ transaction was seen.
 
   - `int64 previous_amount`: The previous output value.
 
-- `repeated Output credits`: Properties for every output controlled by the wallet.
+- `repeated Output credits`: Properties for every output whose first
+  address is controlled by the wallet.
 
   **Nested message:** `Output`
 

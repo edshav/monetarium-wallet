@@ -1888,15 +1888,8 @@ func (w *Wallet) CommittedTickets(ctx context.Context, tickets []*chainhash.Hash
 				continue
 			}
 
-			// We only support Hash160 addresses.
-			var hash160 []byte
-			switch bestAddr := bestAddr.(type) {
-			case stdaddr.Hash160er:
-				hash160 = bestAddr.Hash160()[:]
-			}
-			if hash160 == nil || !w.manager.ExistsHash160(
-				addrmgrNs, hash160) {
-				log.Debugf("not our address: hash160=%x", hash160)
+			if !w.manager.ExistsAddress(addrmgrNs, bestAddr) {
+				log.Debugf("not our address: %v", bestAddr)
 				continue
 			}
 			ticketHash := tx.TxHash()
@@ -5121,14 +5114,7 @@ func (w *Wallet) hasVotingAuthority(addrmgrNs walletdb.ReadBucket, ticketPurchas
 	out := ticketPurchase.TxOut[0]
 	_, addrs := stdscript.ExtractAddrs(out.Version, out.PkScript, w.chainParams)
 	for _, a := range addrs {
-		var hash160 *[20]byte
-		switch a := a.(type) {
-		case stdaddr.Hash160er:
-			hash160 = a.Hash160()
-		default:
-			continue
-		}
-		if w.manager.ExistsHash160(addrmgrNs, hash160[:]) {
+		if w.manager.ExistsAddress(addrmgrNs, a) {
 			haveKey, err := w.manager.HavePrivateKey(addrmgrNs, a)
 			return true, haveKey, err
 		}
@@ -6215,14 +6201,7 @@ func (w *Wallet) isRelevantTx(dbtx walletdb.ReadTx, tx *wire.MsgTx) bool {
 	for _, out := range tx.TxOut {
 		_, addrs := stdscript.ExtractAddrs(out.Version, out.PkScript, w.chainParams)
 		for _, a := range addrs {
-			var hash160 *[20]byte
-			switch a := a.(type) {
-			case stdaddr.Hash160er:
-				hash160 = a.Hash160()
-			default:
-				continue
-			}
-			if w.manager.ExistsHash160(addrmgrNs, hash160[:]) {
+			if w.manager.ExistsAddress(addrmgrNs, a) {
 				return true
 			}
 		}
